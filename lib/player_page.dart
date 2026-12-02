@@ -26,7 +26,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   List<Cue> _cues = [];
   int _done = 0, _total = 0;
-  bool _busy = true, _finished = false, _showSubs = true, _disposed = false;
+  bool _busy = false, _started = false, _finished = false, _showSubs = true, _disposed = false;
   String? _error;
   double _fontSize = 24;
 
@@ -34,7 +34,6 @@ class _PlayerPageState extends State<PlayerPage> {
   void initState() {
     super.initState();
     _player.open(Media(widget.path));
-    _start();
   }
 
   @override
@@ -48,6 +47,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _start() async {
     setState(() {
       _busy = true;
+      _started = true;
       _error = null;
     });
     try {
@@ -112,6 +112,26 @@ class _PlayerPageState extends State<PlayerPage> {
       );
 
   Widget _status() {
+    if (!_started && _error == null) {
+      return _card(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('ترجمة هذا الفيديو إلى ${widget.lang.native}',
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: _start,
+                icon: const Icon(Icons.translate_rounded),
+                label: const Text('ترجم الفيديو'),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     if (_error != null) {
       return _card(
         color: const Color(0x33FF5252),
