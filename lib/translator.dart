@@ -200,7 +200,7 @@ class Translator {
           'parts': [
             {'text': prompt},
             {
-              'inline_data': {'mime_type': 'audio/wav', 'data': base64Encode(wav)}
+              'inlineData': {'mimeType': 'audio/wav', 'data': base64Encode(wav)}
             },
           ]
         }
@@ -224,52 +224,72 @@ class Translator {
     return _parse(await _generate(body));
   }
 
+  /// مفاتيح AIza تعمل مع Gemini API، ومفاتيح AQ. (Vertex AI express) تعمل مع aiplatform.
+  late bool _vertex = !apiKey.startsWith('AIza');
+
+  Uri _url(String model) => Uri.parse(_vertex
+      ? 'https://aiplatform.googleapis.com/v1/publishers/google/models/$model:generateContent'
+      : 'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent');
+
   Future<String> _generate(String body) async {
     String? lastErr;
     var quota = false;
-    for (var mi = _modelIdx; mi < _models.length; mi++) {
-      for (var attempt = 0; attempt < 3; attempt++) {
-        http.Response r;
-        try {
-          r = await _client
-              .post(
-                Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/${_models[mi]}:generateContent'),
-                headers: {'Content-Type': 'application/json', 'x-goog-api-key': apiKey},
-                body: body,
-              )
-              .timeout(const Duration(minutes: 5));
-        } on SocketException {
-          throw TranslateException('لا يوجد اتصال بالإنترنت. تحقق من الشبكة ثم أعد المحاولة.');
-        } on http.ClientException {
-          throw TranslateException('لا يوجد اتصال بالإنترنت. تحقق من الشبكة ثم أعد المحاولة.');
-        } on TimeoutException {
-          lastErr = 'انتهت مهلة الاتصال بالخدمة.';
-          continue;
-        }
-
-        if (r.statusCode == 200) {
-          _modelIdx = mi;
-          return _extractText(r.body);
-        }
-        final msg = _errMsg(r.body);
-        lastErr = msg;
-        quota = r.statusCode == 429;
-        if (r.statusCode == 429 || r.statusCode >= 500) {
-          if (attempt < 2) {
-            await Future.delayed(Duration(seconds: 6 + attempt * 10));
+    for (var round = 0; round < 2; round++) {
+      String? keyErr;
+      models:
+      for (var mi = _modelIdx; mi < _models.length; mi++) {
+        for (var attempt = 0; attempt < 3; attempt++) {
+          http.Response r;
+          try {
+            r = await _client
+                .post(
+                  _url(_models[mi]),
+                  headers: {'Content-Type': 'application/json', 'x-goog-api-key': apiKey},
+                  body: body,
+                )
+                .timeout(const Duration(minutes: 5));
+          } on SocketException {
+            throw TranslateException('لا يوجد اتصال بالإنترنت. تحقق من الشبكة ثم أعد المحاولة.');
+          } on http.ClientException {
+            throw TranslateException('لا يوجد اتصال بالإنترنت. تحقق من الشبكة ثم أعد المحاولة.');
+          } on TimeoutException {
+            lastErr = 'انتهت مهلة الاتصال بالخدمة.';
             continue;
           }
-          break; // جرّب النموذج التالي
+
+          if (r.statusCode == 200) {
+            _modelIdx = mi;
+            return _extractText(r.body);
+          }
+          final msg = _errMsg(r.body);
+          final low = msg.toLowerCase();
+          lastErr = '(${r.statusCode}) $msg';
+          quota = r.statusCode == 429;
+          if (r.statusCode == 429 || r.statusCode >= 500) {
+            if (attempt < 2) {
+              await Future.delayed(Duration(seconds: 6 + attempt * 10));
+              continue;
+            }
+            break; // جرّب النموذج التالي
+          }
+          if (r.statusCode == 404 || ((r.statusCode == 400 || r.statusCode == 403) && low.contains('model') && !low.contains('api key'))) {
+            break; // النموذج غير متاح لهذا المفتاح
+          }
+          if (r.statusCode == 401 || r.statusCode == 403 || low.contains('api key') || low.contains('api_key')) {
+            keyErr = lastErr;
+            break models;
+          }
+          throw TranslateException('خطأ من الخدمة $lastErr');
         }
-        final low = msg.toLowerCase();
-        if (r.statusCode == 404 || ((r.statusCode == 400 || r.statusCode == 403) && low.contains('model'))) {
-          break; // النموذج غير متاح لهذا المفتاح
-        }
-        if (r.statusCode == 400 || r.statusCode == 401 || r.statusCode == 403) {
-          throw TranslateException('مفتاح API غير صالح أو غير مفعّل لخدمة Gemini. عدّله من الإعدادات.\n($msg)');
-        }
-        throw TranslateException('خطأ من الخدمة (${r.statusCode}): $msg');
       }
+      if (keyErr == null) break;
+      if (round == 0) {
+        // قد يكون المفتاح من النوع الآخر: بدّل نقطة الاتصال وأعد المحاولة
+        _vertex = !_vertex;
+        _modelIdx = 0;
+        continue;
+      }
+      throw TranslateException('مفتاح API غير صالح أو غير مفعّل. عدّله من الإعدادات.\n$keyErr');
     }
     if (quota) {
       throw TranslateException('تم تجاوز حدّ الاستخدام المسموح لمفتاح API. انتظر قليلًا ثم اضغط إعادة المحاولة.');

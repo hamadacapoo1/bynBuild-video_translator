@@ -155,6 +155,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     if (_busy) {
       final mins = _done * kChunkSec ~/ 60;
+      final pct = _total > 0 ? (_done * 100 / _total).clamp(0, 100).round() : 0;
       return _card(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -178,7 +179,12 @@ class _PlayerPageState extends State<PlayerPage> {
                 value: _total > 0 ? _done / _total : null,
               ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
+            Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: Text('$pct%', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            ),
+            const SizedBox(height: 4),
             Text('يمكنك المشاهدة الآن، وتظهر الترجمة تباعًا كلما اكتمل جزء.',
                 style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12.5)),
           ],
@@ -193,7 +199,7 @@ class _PlayerPageState extends State<PlayerPage> {
         const SizedBox(width: 10),
         Expanded(
           child: Text(
-            empty ? 'لم أجد كلامًا مسموعًا في هذا الفيديو.' : 'اكتملت الترجمة إلى ${widget.lang.native}.',
+            empty ? 'لم أجد كلامًا مسموعًا في هذا الفيديو.' : 'اكتملت الترجمة (100%) إلى ${widget.lang.native}.',
             style: const TextStyle(fontWeight: FontWeight.w600),
           ),
         ),
