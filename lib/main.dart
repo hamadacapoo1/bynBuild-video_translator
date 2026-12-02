@@ -72,7 +72,7 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     setState(() {
       _prefs = p;
-      _apiKey = p.getString('api_key') ?? kDefaultApiKey;
+      _apiKey = p.getString('api_key_v2') ?? kDefaultApiKey;
       _lang = kLangs.firstWhere((l) => l.code == code, orElse: () => kLangs.first);
       _recents = rec;
     });
@@ -126,13 +126,13 @@ class _HomePageState extends State<HomePage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('مفتاح Google API (Gemini)'),
+            const Text('مفتاح API (Groq أو Google Gemini)'),
             const SizedBox(height: 8),
             TextField(
               controller: c,
               obscureText: true,
               textDirection: TextDirection.ltr,
-              decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'AQ.… أو AIza…'),
+              decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'gsk_… أو AIza…'),
             ),
           ],
         ),
@@ -144,7 +144,7 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (res != null && res.isNotEmpty) {
-      await _prefs?.setString('api_key', res);
+      await _prefs?.setString('api_key_v2', res);
       if (mounted) setState(() => _apiKey = res);
     }
   }
@@ -181,7 +181,7 @@ class _HomePageState extends State<HomePage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text('مترجم الفيديو', style: t.titleLarge?.copyWith(fontWeight: FontWeight.bold)),
-                      Text('ترجمة بواسطة Gemini من Google',
+                      Text('ترجمة بالذكاء الاصطناعي (Groq / Gemini)',
                           style: t.bodySmall?.copyWith(color: Colors.white60)),
                     ],
                   ),

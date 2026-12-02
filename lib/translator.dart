@@ -7,8 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
-/// المفتاح الافتراضي (يمكن تغييره من الإعدادات داخل التطبيق).
-const kDefaultApiKey = 'AQ.Ab8RN6J9K_oQuoc4MzKdwGHfhJgROyn1dPp8TLVaav9ZxwQMrw';
+/// المفتاح الافتراضي (Groq) - يمكن تغييره من الإعدادات داخل التطبيق.
+const kDefaultApiKey = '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';
 
 /// طول المقطع الصوتي الذي يُترجم في كل طلب (بالثواني).
 const kChunkSec = 300;
@@ -20,6 +20,8 @@ const _models = [
   'gemini-3.5-flash',
   'gemini-2.5-flash',
 ];
+
+typedef _Seg = ({double s, double e, String t});
 
 class Lang {
   const Lang(this.code, this.name, this.native, this.rtl);
@@ -187,6 +189,7 @@ class Translator {
   }
 
   Future<List<Cue>> _transcribe(Uint8List wav, Lang lang) async {
+    if (apiKey.startsWith('gsk_')) return _groqTranscribe(wav, lang);
     final prompt = 'You are a professional subtitle translator. Listen to this audio, which is a part of a '
         'video\'s soundtrack. Transcribe all spoken dialogue and sung lyrics, and translate them into '
         '${lang.name}. Return a JSON array of subtitle cues in chronological order. Each cue has: '
@@ -295,6 +298,145 @@ class Translator {
       throw TranslateException('تم تجاوز حدّ الاستخدام المسموح لمفتاح API. انتظر قليلًا ثم اضغط إعادة المحاولة.');
     }
     throw TranslateException('فشلت الترجمة: ${lastErr ?? 'خطأ غير معروف'}');
+  }
+
+
+  // ───────────── Groq: Whisper (تفريغ الصوت) + Llama (الترجمة) ─────────────
+  static const _whisperModels = ['whisper-large-v3', 'whisper-large-v3-turbo'];
+  static const _chatModels = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'llama-3.1-8b-instant'];
+  static const _groq = 'https://api.groq.com/openai/v1';
+  static const _noNet = 'لا يوجد اتصال بالإنترنت. تحقق من الشبكة ثم أعد المحاولة.';
+  int _chatIdx = 0;
+
+  String _utf(http.Response r) => utf8.decode(r.bodyBytes, allowMalformed: true);
+
+  TranslateException _groqError(int code, String msg) {
+    if (code == 401) return TranslateException('مفتاح Groq غير صالح. عدّله من الإعدادات.\n($msg)');
+    if (code == 413) return TranslateException('مقطع الصوت أكبر من المسموح به لدى Groq.');
+    if (code == 429) {
+      return TranslateException(
+          'تم تجاوز حدّ الاستخدام المجاني لدى Groq. انتظر قليلًا (أو إلى الغد إن كان الحد اليومي) ثم اضغط إعادة المحاولة.\n($msg)');
+    }
+    return TranslateException('خطأ من الخدمة ($code): $msg');
+  }
+
+  /// يرسل الطلب مع إعادة المحاولة عند 429 و 5xx وانقطاع المهلة.
+  Future<http.Response> _groqSend(Future<http.Response> Function() send) async {
+    for (var attempt = 0;; attempt++) {
+      http.Response r;
+      try {
+        r = await send().timeout(const Duration(minutes: 5));
+      } on SocketException {
+        throw TranslateException(_noNet);
+      } on http.ClientException {
+        throw TranslateException(_noNet);
+      } on TimeoutException {
+        if (attempt >= 2) throw TranslateException('انتهت مهلة الاتصال بالخدمة.');
+        continue;
+      }
+      if ((r.statusCode == 429 || r.statusCode >= 500) && attempt < 4) {
+        final ra = int.tryParse(r.headers['retry-after'] ?? '') ?? (8 + attempt * 8);
+        await Future.delayed(Duration(seconds: ra.clamp(2, 60).toInt()));
+        continue;
+      }
+      return r;
+    }
+  }
+
+  Future<List<Cue>> _groqTranscribe(Uint8List wav, Lang lang) async {
+    final segs = await _whisper(wav);
+    final out = <Cue>[];
+    for (var i = 0; i < segs.length; i += 40) {
+      final end = i + 40 < segs.length ? i + 40 : segs.length;
+      final batch = segs.sublist(i, end);
+      final tr = await _translateBatch(batch.map((x) => x.t).toList(), lang);
+      for (var j = 0; j < batch.length; j++) {
+        final t = tr[j].trim();
+        if (t.isEmpty) continue;
+        final b = batch[j];
+        out.add(Cue(b.s, b.e > b.s ? b.e : b.s + 2, t));
+      }
+    }
+    return out;
+  }
+
+  Future<List<_Seg>> _whisper(Uint8List wav) async {
+    int? lastCode;
+    var lastMsg = '';
+    for (final model in _whisperModels) {
+      final r = await _groqSend(() async {
+        final req = http.MultipartRequest('POST', Uri.parse('$_groq/audio/transcriptions'))
+          ..headers['Authorization'] = 'Bearer $apiKey'
+          ..fields['model'] = model
+          ..fields['response_format'] = 'verbose_json'
+          ..fields['temperature'] = '0'
+          ..files.add(http.MultipartFile.fromBytes('file', wav, filename: 'chunk.wav'));
+        return http.Response.fromStream(await _client.send(req));
+      });
+      final body = _utf(r);
+      if (r.statusCode == 200) {
+        final m = jsonDecode(body) as Map<String, dynamic>;
+        final out = <_Seg>[];
+        for (final x in (m['segments'] as List? ?? const [])) {
+          if (x is! Map) continue;
+          final t = (x['text'] ?? '').toString().trim();
+          final ns = (x['no_speech_prob'] as num?)?.toDouble() ?? 0;
+          if (t.isEmpty || ns > 0.8) continue;
+          out.add((s: (x['start'] as num).toDouble(), e: (x['end'] as num).toDouble(), t: t));
+        }
+        return out;
+      }
+      lastCode = r.statusCode;
+      lastMsg = _errMsg(body);
+      if (r.statusCode == 401) throw _groqError(401, lastMsg);
+      // 404 / 429 / 400: جرّب النموذج التالي
+    }
+    throw _groqError(lastCode ?? 0, lastMsg);
+  }
+
+  Future<List<String>> _translateBatch(List<String> lines, Lang lang) async {
+    final input = {for (var i = 0; i < lines.length; i++) '${i + 1}': lines[i]};
+    final system = 'You are a professional subtitle translator. The user sends a JSON object whose values are '
+        'consecutive lines of speech from a video. Translate every value into ${lang.name}, keeping the same keys. '
+        'Translate the meaning naturally, as subtitles; keep each line short; do not merge, skip or reorder lines; '
+        'do not add notes. Reply with ONLY the resulting JSON object.';
+    int? lastCode;
+    var lastMsg = '';
+    for (var mi = _chatIdx; mi < _chatModels.length; mi++) {
+      final r = await _groqSend(() => _client.post(
+            Uri.parse('$_groq/chat/completions'),
+            headers: {'Authorization': 'Bearer $apiKey', 'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'model': _chatModels[mi],
+              'temperature': 0.2,
+              'response_format': {'type': 'json_object'},
+              'messages': [
+                {'role': 'system', 'content': system},
+                {'role': 'user', 'content': jsonEncode(input)},
+              ],
+            }),
+          ));
+      final body = _utf(r);
+      if (r.statusCode == 200) {
+        try {
+          final content = (jsonDecode(body)['choices'][0]['message']['content'] ?? '').toString();
+          final a = content.indexOf('{');
+          final b = content.lastIndexOf('}');
+          final m = jsonDecode(content.substring(a, b + 1)) as Map<String, dynamic>;
+          _chatIdx = mi;
+          return [for (var i = 0; i < lines.length; i++) (m['${i + 1}'] ?? lines[i]).toString()];
+        } catch (_) {
+          lastCode = 0;
+          lastMsg = '';
+          continue;
+        }
+      }
+      lastCode = r.statusCode;
+      lastMsg = _errMsg(body);
+      if (r.statusCode == 401) throw _groqError(401, lastMsg);
+    }
+    if (lastCode == 0) throw TranslateException('وصل ردّ غير مفهوم من خدمة الترجمة، أعد المحاولة.');
+    throw _groqError(lastCode ?? 0, lastMsg);
   }
 
   String _errMsg(String body) {
