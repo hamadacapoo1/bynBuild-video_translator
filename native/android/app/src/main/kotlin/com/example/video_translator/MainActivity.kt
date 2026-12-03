@@ -82,6 +82,47 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // ───────────── استقبال الروابط المشارَكة من التطبيقات الأخرى ─────────────
+    private var shareChannel: MethodChannel? = null
+    private var pendingShare: String? = null
+
+    private fun readShared(i: android.content.Intent?): String? {
+        if (i == null || i.action != android.content.Intent.ACTION_SEND) return null
+        val t = i.getCharSequenceExtra(android.content.Intent.EXTRA_TEXT)?.toString()
+        return if (t.isNullOrBlank()) null else t
+    }
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        val fromHistory = (intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (savedInstanceState == null && !fromHistory) pendingShare = readShared(intent)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val t = readShared(intent) ?: return
+        val ch = shareChannel
+        if (ch != null) ch.invokeMethod("shared", t) else pendingShare = t
+    }
+
+    private val pending = HashMap<Int, MethodChannel.Result>()
+    private val RC_NOTIF = 7731
+    private val RC_BATTERY = 7732
+    private val RC_INSTALL = 7733
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        pending.remove(requestCode)?.success(
+            grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        pending.remove(requestCode)?.success(true)
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
     private val muxWorker = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
@@ -89,8 +130,109 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         setupBurn(flutterEngine)
+        shareChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "share_intent").also { ch ->
+            ch.setMethodCallHandler { call, result ->
+                if (call.method == "initial") {
+                    result.success(pendingShare)
+                    pendingShare = null
+                } else result.notImplemented()
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "audio_extractor")
             .setMethodCallHandler { call, result ->
+                if (call.method == "perm_state") {
+                    val pm = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+                    result.success(
+                        mapOf(
+                            "notif" to (Build.VERSION.SDK_INT < 33 ||
+                                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                                android.content.pm.PackageManager.PERMISSION_GRANTED),
+                            "battery" to (Build.VERSION.SDK_INT < 23 || pm.isIgnoringBatteryOptimizations(packageName)),
+                            "install" to (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()),
+                        )
+                    )
+                    return@setMethodCallHandler
+                }
+                if (call.method == "request_notif") {
+                    if (Build.VERSION.SDK_INT < 33) {
+                        result.success(true)
+                    } else {
+                        pending[RC_NOTIF] = result
+                        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), RC_NOTIF)
+                    }
+                    return@setMethodCallHandler
+                }
+                if (call.method == "request_battery") {
+                    try {
+                        val i = android.content.Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:$packageName")
+                        )
+                        pending[RC_BATTERY] = result
+                        startActivityForResult(i, RC_BATTERY)
+                    } catch (e: Throwable) {
+                        pending.remove(RC_BATTERY)
+                        try {
+                            pending[RC_BATTERY] = result
+                            startActivityForResult(
+                                android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                                RC_BATTERY
+                            )
+                        } catch (e2: Throwable) {
+                            pending.remove(RC_BATTERY)
+                            result.success(false)
+                        }
+                    }
+                    return@setMethodCallHandler
+                }
+                if (call.method == "open_install_settings") {
+                    try {
+                        val st = android.content.Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            android.net.Uri.parse("package:$packageName")
+                        )
+                        pending[RC_INSTALL] = result
+                        startActivityForResult(st, RC_INSTALL)
+                    } catch (e: Throwable) {
+                        pending.remove(RC_INSTALL)
+                        result.success(false)
+                    }
+                    return@setMethodCallHandler
+                }
+                if (call.method == "bg_update") {
+                    val title = call.argument<String>("title") ?: "مترجم الفيديو"
+                    val text = call.argument<String>("text") ?: ""
+                    val pct = call.argument<Number>("pct")?.toInt() ?: -1
+                    val cancelable = call.argument<Boolean>("cancel") ?: false
+                    try {
+                        if (ProgressService.running) {
+                            ProgressService.notifyUpdate(this, title, text, pct, cancelable)
+                        } else {
+                            val i = android.content.Intent(this, ProgressService::class.java)
+                            i.putExtra("title", title); i.putExtra("text", text); i.putExtra("pct", pct)
+                            i.putExtra("cancel", cancelable)
+                            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                        }
+                        result.success(true)
+                    } catch (e: Throwable) {
+                        result.success(false) // مثلًا: بدء خدمة من الخلفية غير مسموح
+                    }
+                    return@setMethodCallHandler
+                }
+                if (call.method == "bg_stop") {
+                    try { stopService(android.content.Intent(this, ProgressService::class.java)) } catch (_: Throwable) {}
+                    result.success(true)
+                    return@setMethodCallHandler
+                }
+                if (call.method == "bg_done") {
+                    ProgressService.notifyDone(
+                        this,
+                        call.argument<String>("title") ?: "مترجم الفيديو",
+                        call.argument<String>("text") ?: ""
+                    )
+                    result.success(true)
+                    return@setMethodCallHandler
+                }
                 if (call.method == "ig_cookies") {
                     try {
                         val cm = android.webkit.CookieManager.getInstance()
@@ -262,7 +404,9 @@ class MainActivity : FlutterActivity() {
     }
 
     // ───────────── حفظ الفيديو مع الترجمة المحروقة ─────────────
-    @Volatile private var cancelBurn = false
+    private var cancelBurn: Boolean
+        get() = ProgressService.cancelBurn
+        set(v) { ProgressService.cancelBurn = v }
     private val burnWorker = Executors.newSingleThreadExecutor()
     private lateinit var burnChannel: MethodChannel
 

@@ -8,6 +8,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'background.dart';
 import 'browser_page.dart';
 import 'history.dart';
 import 'instagram.dart';
@@ -74,15 +75,109 @@ class _HomePageState extends State<HomePage> {
   bool _igLogged = false;
   bool _igPrompted = false; // سؤال تسجيل الدخول يظهر مرة واحدة لكل رابط إنستجرام
   final Map<String, String> _referers = {};
+  static const _shareCh = MethodChannel('share_intent');
 
   @override
   void initState() {
     super.initState();
     _load();
     QueueManager.I.load();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) UpdateChecker.checkOnStartup(context);
+    // رابط يصل أثناء فتح التطبيق (مشاركة من تطبيق آخر)
+    _shareCh.setMethodCallHandler((call) async {
+      if (call.method == 'shared') _onShared(call.arguments as String?);
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await _askFirstRunPermissions();
+      if (!mounted) return;
+      UpdateChecker.checkOnStartup(context);
+      // رابط فتح التطبيق من الأساس (تشغيل بارد)
+      try {
+        final t = await _shareCh.invokeMethod<String>('initial');
+        if (t != null) _onShared(t);
+      } catch (_) {}
+    });
+  }
+
+  /// أول تشغيل: يشرح الصلاحيات (الإشعارات، تجاوز تحسين البطارية، تثبيت التطبيقات) ويطلبها بالترتيب.
+  /// الإنترنت وحفظ الفيديوهات في المعرض لا يحتاجان موافقة يدوية.
+  Future<void> _askFirstRunPermissions() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      if (p.getBool('perms_asked_v2') == true) return;
+      const ch = MethodChannel('audio_extractor');
+      final st = Map<String, dynamic>.from(await ch.invokeMethod('perm_state') as Map);
+      final needNotif = st['notif'] != true;
+      final needBat = st['battery'] != true;
+      final needInst = st['install'] != true;
+      if (!needNotif && !needBat && !needInst) {
+        await p.setBool('perms_asked_v2', true);
+        return;
+      }
+      if (!mounted) return;
+      Widget row(IconData i, String t) => Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Icon(i, size: 20, color: Colors.white70),
+              const SizedBox(width: 10),
+              Expanded(child: Text(t, style: const TextStyle(height: 1.5))),
+            ]),
+          );
+      final go = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('صلاحيات التطبيق'),
+          content: SingleChildScrollView(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('لكي يعمل التطبيق بشكل كامل يحتاج الصلاحيات التالية:', style: TextStyle(height: 1.5)),
+              const SizedBox(height: 14),
+              if (needNotif) row(Icons.notifications_active_outlined, 'الإشعارات: لعرض تقدم الترجمة والتحميل.'),
+              if (needBat)
+                row(Icons.battery_charging_full_rounded,
+                    'تجاوز تحسين البطارية: ليكمل الترجمة والتحميل في الخلفية دون أن يوقفه النظام.'),
+              if (needInst) row(Icons.system_update_alt_rounded, 'تثبيت التطبيقات: لتثبيت التحديثات الجديدة.'),
+              const SizedBox(height: 4),
+              const Text('ستظهر لك نوافذ النظام تباعًا؛ اضغط "سماح" في كل واحدة.',
+                  style: TextStyle(color: Colors.white60, fontSize: 12.5, height: 1.5)),
+            ]),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لاحقًا')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('متابعة')),
+          ],
+        ),
+      );
+      await p.setBool('perms_asked_v2', true);
+      if (go != true) return;
+      if (needNotif) await ch.invokeMethod('request_notif');
+      if (needBat) await ch.invokeMethod('request_battery');
+      if (needInst) await ch.invokeMethod('open_install_settings');
+    } catch (_) {}
+  }
+
+  /// يلتقط أول رابط من النص المشارَك ويضعه في خانة "ترجمة فيديو من رابط".
+  Future<void> _onShared(String? raw) async {
+    if (!mounted) return;
+    final m = RegExp(r'https?://[^\s]+', caseSensitive: false).firstMatch(raw ?? '');
+    if (m == null) {
+      _snack('لم أجد رابطًا في المحتوى المشارَك.');
+      return;
+    }
+    final url = m.group(0)!.replaceAll(RegExp(r'[)\]}>.,;!؟،"\x27]+$'), '');
+    if (_downloading) {
+      _snack('انتظر انتهاء التحميل الحالي ثم شارك الرابط مرة أخرى.');
+      return;
+    }
+    Navigator.of(context).popUntil((r) => r.isFirst); // العودة للشاشة الرئيسية
+    setState(() {
+      _linkCtrl.text = url;
+      _directCtrl.clear();
+      _options = [];
+      _igPrompted = false;
+    });
+    _snack('تم استلام الرابط ✓ اختر الإجراء المناسب.');
+    await _onLinkChanged(url);
   }
 
   Future<void> _load() async {
@@ -118,6 +213,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _cancelDl = true;
+    _shareCh.setMethodCallHandler(null);
     _linkCtrl.dispose();
     _directCtrl.dispose();
     super.dispose();
@@ -234,6 +330,7 @@ class _HomePageState extends State<HomePage> {
     Downloaded? r;
     try {
       void prog(double? p) {
+        Bg.update('dl', 'جارٍ تحميل الفيديو', _titles[text] ?? text, pct: p == null ? null : (p * 100).round());
         if (mounted) setState(() => _dlProgress = p);
       }
 
@@ -272,6 +369,8 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       _snack('تعذّر تحميل الفيديو: $e');
     }
+    await Bg.end('dl');
+    if (r != null) Bg.done('اكتمل تحميل الفيديو', r.name);
     if (mounted) setState(() => _downloading = false);
     if (r != null && mounted) {
       if (saveOnly) {

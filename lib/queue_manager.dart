@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'background.dart';
 import 'translator.dart';
 
 enum QStatus { waiting, running, done, error }
@@ -178,6 +179,7 @@ class QueueManager extends ChangeNotifier {
     _running = true;
     _stop = false;
     pauseReason = null;
+    Bg.update('queue', 'ترجمة الطابور', 'جارٍ التحضير…'); // يبقي الخدمة الأمامية شغّالة دون انقطاع
     notifyListeners();
     try {
       while (!_stop) {
@@ -196,6 +198,7 @@ class QueueManager extends ChangeNotifier {
         notifyListeners();
 
         final tr = Translator(kDefaultApiKey.trim());
+        Bg.update('queue', 'ترجمة الطابور', '${cur.name} • المتبقي بعده: $waitingCount');
         try {
           if (!await File(cur.path).exists()) {
             throw TranslateException('ملف الفيديو لم يعد موجودًا (ربما حُذفت نسخته المؤقتة).');
@@ -210,6 +213,8 @@ class QueueManager extends ChangeNotifier {
               cur.done = done;
               cur.total = total;
               cur.cues = cues.length;
+              Bg.update('queue', 'ترجمة الطابور • المتبقي بعده: $waitingCount', '${cur.name} • $done/$total',
+                  pct: total > 0 ? (done * 100 / total).round() : null);
               notifyListeners();
             },
           );
@@ -244,6 +249,10 @@ class QueueManager extends ChangeNotifier {
     } finally {
       _running = false;
       _stop = false;
+      await Bg.end('queue');
+      if (doneCount > 0 && waitingCount == 0) {
+        Bg.done('اكتملت الترجمة', 'تمت ترجمة $doneCount فيديو${errorCount > 0 ? ' • فشل $errorCount' : ''}');
+      }
       notifyListeners();
     }
   }

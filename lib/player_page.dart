@@ -8,6 +8,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import 'background.dart';
 import 'queue_manager.dart';
 import 'subtitles.dart';
 import 'translator.dart';
@@ -70,6 +71,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _bc.setMethodCallHandler((call) async {
       if (call.method == 'progress' && mounted) {
         setState(() => _exportPct = (call.arguments as num).toInt());
+        Bg.update('burn', 'جارٍ حفظ الفيديو بالترجمة', widget.name, pct: _exportPct, cancelable: true);
       }
     });
   }
@@ -79,9 +81,19 @@ class _PlayerPageState extends State<PlayerPage> {
     _disposed = true;
     _applyTimer?.cancel();
     QueueManager.I.removeListener(_onQueue);
-    if (_exporting) _bc.invokeMethod('cancel');
-    _bc.setMethodCallHandler(null);
-    _tr.close();
+    if (_exporting) {
+      // الحفظ بالترجمة المحروقة يكمل في الخلفية؛ نُبقي استقبال التقدم لتحديث الإشعار فقط
+      final n = widget.name;
+      _bc.setMethodCallHandler((call) async {
+        if (call.method == 'progress') {
+          Bg.update('burn', 'جارٍ حفظ الفيديو بالترجمة', n, pct: (call.arguments as num).toInt(), cancelable: true);
+        }
+      });
+    } else {
+      _bc.setMethodCallHandler(null);
+    }
+    // لو الترجمة شغّالة نترك الاتصال مفتوحًا لحين تسليمها للطابور (يُغلق في نهاية _start)
+    if (!_busy) _tr.close();
     _player.dispose();
     super.dispose();
   }
@@ -97,6 +109,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _started = true;
       _error = null;
     });
+    Bg.update('player', 'جارٍ ترجمة الفيديو', widget.name);
     try {
       await _tr.run(
         path: widget.path,
@@ -104,6 +117,8 @@ class _PlayerPageState extends State<PlayerPage> {
         name: widget.name,
         cancelled: () => _disposed,
         onProgress: (cues, done, total) {
+          Bg.update('player', 'جارٍ ترجمة الفيديو', '${widget.name} • $done/$total',
+              pct: total > 0 ? (done * 100 / total).round() : null);
           if (_disposed) return;
           setState(() {
             _cues = cues;
@@ -113,7 +128,11 @@ class _PlayerPageState extends State<PlayerPage> {
           _applySubs();
         },
       );
-      if (!_disposed) {
+      if (_disposed) {
+        // خرج المستخدم من الشاشة أثناء الترجمة: نكمل في الخلفية عبر الطابور (يستأنف من آخر مقطع محفوظ)
+        await QueueManager.I.add([(path: widget.path, name: widget.name)], widget.lang);
+      } else {
+        Bg.done('اكتملت الترجمة', widget.name);
         setState(() {
           _busy = false;
           _finished = true;
@@ -133,6 +152,9 @@ class _PlayerPageState extends State<PlayerPage> {
           _error = 'حدث خطأ غير متوقع: $e';
         });
       }
+    } finally {
+      if (_disposed) _tr.close();
+      Bg.end('player');
     }
   }
 
@@ -397,6 +419,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _exportPct = 0;
     });
     String? msg;
+    Bg.update('burn', 'جارٍ حفظ الفيديو بالترجمة', widget.name, cancelable: true);
     try {
       final where = await _bc.invokeMethod<String>('burn', {
         'path': widget.path,
@@ -409,6 +432,10 @@ class _PlayerPageState extends State<PlayerPage> {
       msg = 'تم حفظ الفيديو في: $where';
     } on PlatformException catch (e) {
       if (e.code != 'CANCELLED') msg = 'تعذّر حفظ الفيديو: ${e.message}';
+    }
+    Bg.end('burn');
+    if (msg != null) {
+      Bg.done(msg.startsWith('تعذّر') ? 'تعذّر حفظ الفيديو' : 'تم حفظ الفيديو', msg, force: !mounted);
     }
     if (!mounted) return;
     setState(() => _exporting = false);
