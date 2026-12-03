@@ -3,10 +3,12 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'link_download.dart';
 import 'player_page.dart';
 import 'translator.dart';
 
@@ -53,6 +55,14 @@ class _HomePageState extends State<HomePage> {
   Lang _lang = kLangs.first;
   List<Map<String, String>> _recents = [];
   bool _picking = false;
+  final TextEditingController _linkCtrl = TextEditingController();
+  final LinkDownloader _dl = LinkDownloader();
+  bool _downloading = false, _cancelDl = false;
+  double? _dlProgress;
+  final LinkExtractor _ex = LinkExtractor();
+  bool _extracting = false;
+  List<String> _found = [];
+  final Map<String, String> _referers = {};
 
   @override
   void initState() {
@@ -88,6 +98,221 @@ class _HomePageState extends State<HomePage> {
     } finally {
       if (mounted) setState(() => _picking = false);
     }
+  }
+
+  @override
+  void dispose() {
+    _cancelDl = true;
+    _linkCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pasteLink() async {
+    final d = await Clipboard.getData(Clipboard.kTextPlain);
+    final t = d?.text?.trim();
+    if (t != null && t.isNotEmpty) setState(() => _linkCtrl.text = t);
+  }
+
+  Future<void> _fromLink() async {
+    final text = _linkCtrl.text.trim();
+    if (text.isEmpty) {
+      _snack('الصق رابط الفيديو أولًا.');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _downloading = true;
+      _cancelDl = false;
+      _dlProgress = null;
+    });
+    Downloaded? r;
+    try {
+      r = await _dl.download(
+        text,
+        onProgress: (p) {
+          if (mounted) setState(() => _dlProgress = p);
+        },
+        cancelled: () => _cancelDl || !mounted,
+        referer: _referers[text],
+      );
+    } on TranslateException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('تعذّر تحميل الفيديو: $e');
+    }
+    if (mounted) setState(() => _downloading = false);
+    if (r != null && mounted) {
+      _linkCtrl.clear();
+      await _open(r.path, r.name);
+    }
+  }
+
+  Future<void> _extract() async {
+    final text = _linkCtrl.text.trim();
+    if (text.isEmpty) {
+      _snack('الصق رابط الصفحة أولًا.');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _extracting = true;
+      _found = [];
+    });
+    try {
+      final r = await _ex.extract(text);
+      if (!mounted) return;
+      for (final u in r.urls) {
+        _referers[u] = r.page;
+      }
+      setState(() {
+        _found = r.urls;
+        if (r.urls.length == 1) _linkCtrl.text = r.urls.first;
+      });
+      _snack(r.urls.length == 1
+          ? 'تم استخراج الرابط المباشر ✓'
+          : 'وجدت ${r.urls.length} روابط، اختر واحدًا منها.');
+    } on TranslateException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('تعذّر قراءة الصفحة: $e');
+    }
+    if (mounted) setState(() => _extracting = false);
+  }
+
+  Widget _foundList() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 4),
+        const Text('الروابط المستخرجة (اضغط لاختيار رابط):',
+            style: TextStyle(fontSize: 13, color: Colors.white70)),
+        const SizedBox(height: 8),
+        for (final u in _found)
+          Container(
+            margin: const EdgeInsets.only(bottom: 6),
+            decoration: BoxDecoration(
+              color: u == _linkCtrl.text.trim()
+                  ? const Color(0x33E53935)
+                  : Colors.white.withValues(alpha: 0.05),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: ListTile(
+              dense: true,
+              onTap: () => setState(() => _linkCtrl.text = u),
+              title: Directionality(
+                textDirection: TextDirection.ltr,
+                child: Text(u, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+              ),
+              trailing: IconButton(
+                tooltip: 'نسخ',
+                icon: const Icon(Icons.copy_rounded, size: 18),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: u));
+                  _snack('تم نسخ الرابط');
+                },
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _linkCard(TextTheme t) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(24),
+        color: Colors.white.withValues(alpha: 0.06),
+        border: Border.all(color: const Color(0x33FF8A80)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                  color: const Color(0xFFE53935).withValues(alpha: 0.25), shape: BoxShape.circle),
+              child: const Icon(Icons.link_rounded, color: Color(0xFFFF8A80)),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('ترجمة فيديو من رابط', style: t.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                  Text('يوتيوب • رابط مباشر • أو صفحة فيها فيديو لاستخراج رابطه',
+                      style: t.bodySmall?.copyWith(color: Colors.white60)),
+                ],
+              ),
+            ),
+          ]),
+          const SizedBox(height: 14),
+          TextField(
+            controller: _linkCtrl,
+            enabled: !_downloading,
+            keyboardType: TextInputType.url,
+            textDirection: TextDirection.ltr,
+            textInputAction: TextInputAction.go,
+            onSubmitted: (_) => _fromLink(),
+            decoration: InputDecoration(
+              hintText: 'https://...',
+              filled: true,
+              fillColor: Colors.white.withValues(alpha: 0.06),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: BorderSide.none),
+              suffixIcon: IconButton(
+                tooltip: 'لصق',
+                icon: const Icon(Icons.content_paste_rounded),
+                onPressed: _downloading ? null : _pasteLink,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (_downloading) ...[
+            Row(children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: LinearProgressIndicator(minHeight: 6, value: _dlProgress),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Text(_dlProgress == null ? '…' : '${(_dlProgress! * 100).round()}%',
+                  style: const TextStyle(fontWeight: FontWeight.bold)),
+            ]),
+            const SizedBox(height: 6),
+            Row(children: [
+              const Expanded(child: Text('جارٍ تحميل الفيديو…', style: TextStyle(color: Colors.white70))),
+              TextButton(onPressed: () => setState(() => _cancelDl = true), child: const Text('إلغاء')),
+            ]),
+          ] else ...[
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: _extracting ? null : _extract,
+                icon: _extracting
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.travel_explore_rounded),
+                label: Text(_extracting ? 'جارٍ فحص الصفحة…' : 'استخراج الرابط المباشر من صفحة'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: _extracting ? null : _fromLink,
+                icon: const Icon(Icons.download_rounded),
+                label: const Text('حمّل وافتح للترجمة'),
+              ),
+            ),
+            if (_found.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              _foundList(),
+            ],
+          ],
+        ],
+      ),
+    );
   }
 
   Future<void> _open(String path, String name) async {
@@ -232,6 +457,8 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ),
+              const SizedBox(height: 16),
+              _linkCard(t),
               const SizedBox(height: 16),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),

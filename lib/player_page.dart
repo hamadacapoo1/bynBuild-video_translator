@@ -391,9 +391,22 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   Widget build(BuildContext context) {
+    final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
+    // إيماءات الشاشة الكاملة: دبل تاب يمين/شمال = تقديم/تأخير، سحب على اليمين = الصوت، سحب على الشمال = السطوع
+    const gestures = MaterialVideoControlsThemeData(
+      seekOnDoubleTap: true,
+      seekOnDoubleTapBackwardDuration: Duration(seconds: 10),
+      seekOnDoubleTapForwardDuration: Duration(seconds: 10),
+      volumeGesture: true,
+      brightnessGesture: true,
+      gesturesEnabledWhileControlsVisible: true,
+    );
     final video = Directionality(
       textDirection: TextDirection.ltr,
-      child: Video(
+      child: MaterialVideoControlsTheme(
+        normal: landscape ? gestures : const MaterialVideoControlsThemeData(),
+        fullscreen: gestures,
+        child: Video(
         controller: _video,
         subtitleViewConfiguration: SubtitleViewConfiguration(
           style: TextStyle(
@@ -409,10 +422,11 @@ class _PlayerPageState extends State<PlayerPage> {
           textAlign: TextAlign.center,
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 56),
         ),
+        ),
       ),
     );
 
-    if (MediaQuery.orientationOf(context) == Orientation.landscape) {
+    if (landscape) {
       return Scaffold(backgroundColor: Colors.black, body: SizedBox.expand(child: video));
     }
 
