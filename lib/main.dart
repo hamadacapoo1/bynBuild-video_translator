@@ -6,6 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'instagram.dart';
@@ -56,6 +59,8 @@ class _HomePageState extends State<HomePage> {
   Lang _lang = kLangs.first;
   List<Map<String, String>> _recents = [];
   bool _picking = false;
+  bool _checkingUpdate = false;
+  static const String _updateUrl = 'https://github.com/hamadacapoo1/bynBuild-video_translator/releases/latest/download/update.json';
   final TextEditingController _linkCtrl = TextEditingController();
   final LinkDownloader _dl = LinkDownloader();
   bool _downloading = false, _cancelDl = false;
@@ -91,6 +96,71 @@ class _HomePageState extends State<HomePage> {
       _lang = kLangs.firstWhere((l) => l.code == code, orElse: () => kLangs.first);
       _recents = rec;
     });
+  }
+
+
+  Future<void> _checkForUpdates() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final response = await http
+          .get(Uri.parse(_updateUrl), headers: {'Cache-Control': 'no-cache'})
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        throw Exception('تعذّر الوصول إلى معلومات التحديث (${response.statusCode})');
+      }
+      final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      final remoteCode = int.tryParse('${data['versionCode'] ?? 0}') ?? 0;
+      final remoteVersion = '${data['version'] ?? 'غير معروف'}';
+      final downloadUrl = '${data['downloadUrl'] ?? ''}';
+      final notes = '${data['releaseNotes'] ?? 'يتوفر إصدار جديد من التطبيق.'}';
+      final info = await PackageInfo.fromPlatform();
+      final localCode = int.tryParse(info.buildNumber) ?? 0;
+      if (!mounted) return;
+      if (remoteCode <= localCode) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('أنت تستخدم أحدث إصدار بالفعل ✓')),
+        );
+        return;
+      }
+      if (downloadUrl.isEmpty || !downloadUrl.startsWith('https://')) {
+        throw Exception('رابط التحديث غير صالح.');
+      }
+      final shouldDownload = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('يتوفر تحديث جديد 🎉'),
+          content: Text(
+            'الإصدار المثبت: ${info.version}\n'
+            'الإصدار الجديد: $remoteVersion\n\n'
+            '$notes\n\n'
+            'اضغط «تحميل التحديث» لتنزيل ملف التثبيت.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لاحقًا')),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.download_rounded),
+              label: const Text('تحميل التحديث'),
+            ),
+          ],
+        ),
+      );
+      if (shouldDownload == true) {
+        final uri = Uri.tryParse(downloadUrl);
+        if (uri == null || !await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+          throw Exception('تعذّر فتح رابط تحميل التحديث.');
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('فشل التحقق من التحديث: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
   }
 
   Future<void> _pick() async {
@@ -588,7 +658,23 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ]),
-              const SizedBox(height: 28),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: _checkingUpdate ? null : _checkForUpdates,
+                  icon: _checkingUpdate
+                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.system_update_alt_rounded),
+                  label: Text(_checkingUpdate ? 'جارٍ التحقق من التحديثات…' : 'التحقق من وجود تحديث'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    foregroundColor: const Color(0xFFFF8A80),
+                    side: const BorderSide(color: Color(0x66FF8A80)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
               Material(
                 color: Colors.transparent,
                 child: InkWell(
