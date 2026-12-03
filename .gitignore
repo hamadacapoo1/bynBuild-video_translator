@@ -4,7 +4,3 @@ android/
 .flutter-plugins*
 .packages
 pubspec.lock
-
-# Android signing credentials (never commit)
-android/key.properties
-android/app/upload-keystore.jks

@@ -181,7 +181,7 @@ class LinkDownloader {
     Future<bool> fetch(StreamInfo info, File f) async {
       final sink = f.openWrite();
       try {
-        await for (final c in yt.videos.streamsClient.get(info)) {
+        await for (final c in yt.videos.streamsClient.get(info).timeout(const Duration(seconds: 20))) {
           if (cancelled()) return false;
           sink.add(c);
           done += c.length;
@@ -221,6 +221,8 @@ class LinkDownloader {
       return (path: out.path, name: name);
     } on PlatformException catch (e) {
       throw TranslateException('تعذّر دمج الصوت مع الفيديو: ${e.message ?? e.code}');
+    } on TimeoutException {
+      throw TranslateException('توقّف التحميل: يوتيوب لا يرسل بيانات لهذه الجودة.');
     } on YoutubeExplodeException catch (e) {
       throw TranslateException('تعذّر تحميل الجودة من يوتيوب: ${e.message}');
     } on SocketException {
@@ -304,7 +306,7 @@ class LinkDownloader {
       var got = 0;
       var aborted = false;
       try {
-        await for (final chunk in yt.videos.streamsClient.get(info)) {
+        await for (final chunk in yt.videos.streamsClient.get(info).timeout(const Duration(seconds: 20))) {
           if (cancelled()) {
             aborted = true;
             break;

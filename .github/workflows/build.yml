@@ -1,105 +1,39 @@
-name: Build and Publish APK Release
-
+name: Build APK
 on:
   push:
-    tags:
-      - "v*"
   workflow_dispatch:
-
-permissions:
-  contents: write
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-
+          java-version: '17'
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: "3.38.x"
+          flutter-version: '3.38.x'
           cache: true
-
       - name: Generate Android platform files
         run: |
           flutter create --platforms=android --project-name video_translator --org com.example .
           rm -rf test
-
       - name: Apply Android config
         run: |
           M=android/app/src/main/AndroidManifest.xml
-          grep -q 'android.permission.INTERNET' "$M" || \
-            sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' "$M"
-          grep -q 'usesCleartextTraffic' "$M" || \
-            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$M"
-          sed -i 's/android:label="[^"]*"/android:label="مترجم الفيديو"/' "$M"
-
+          grep -q 'android.permission.INTERNET' $M || \
+            sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' $M
+          grep -q 'usesCleartextTraffic' $M || \
+            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' $M
+          sed -i 's/android:label="[^"]*"/android:label="مترجم الفيديو"/' $M
       - name: Copy custom native code
         run: |
           if [ -d native/android ]; then cp -r native/android/. android/; fi
-
-      - name: Configure stable Android signing
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          test -n "$KEYSTORE_BASE64" || (echo "Missing GitHub secret ANDROID_KEYSTORE_BASE64" && exit 1)
-          test -n "$KEYSTORE_PASSWORD" || (echo "Missing GitHub secret ANDROID_KEYSTORE_PASSWORD" && exit 1)
-          test -n "$KEY_ALIAS" || (echo "Missing GitHub secret ANDROID_KEY_ALIAS" && exit 1)
-          test -n "$KEY_PASSWORD" || (echo "Missing GitHub secret ANDROID_KEY_PASSWORD" && exit 1)
-          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
-          cat > android/key.properties <<EOF
-          storePassword=$KEYSTORE_PASSWORD
-          keyPassword=$KEY_PASSWORD
-          keyAlias=$KEY_ALIAS
-          storeFile=upload-keystore.jks
-          EOF
-          python3 scripts/configure_android_signing.py
-
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Build signed APK
-        run: flutter build apk --release
-
-      - name: Prepare update metadata
-        id: meta
-        run: |
-          VERSION=$(sed -n 's/^version: \([^+]*\)+.*/\1/p' pubspec.yaml)
-          BUILD=$(sed -n 's/^version: [^+]*+\([0-9]*\).*/\1/p' pubspec.yaml)
-          test -n "$VERSION" && test -n "$BUILD"
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
-            echo "Tag $GITHUB_REF_NAME must match pubspec version v$VERSION"
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          python3 - "$VERSION" "$BUILD" <<'PY'
-          import json, sys
-          version, build = sys.argv[1], int(sys.argv[2])
-          data = {
-              "version": version,
-              "versionCode": build,
-              "downloadUrl": "https://github.com/hamadacapoo1/bynBuild-video_translator/releases/latest/download/app-release.apk",
-              "releaseNotes": "تحديث جديد لتطبيق مترجم الفيديو."
-          }
-          with open("update.json", "w", encoding="utf-8") as f:
-              json.dump(data, f, ensure_ascii=False, indent=2)
-          PY
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: v${{ steps.meta.outputs.version }}
-          name: مترجم الفيديو v${{ steps.meta.outputs.version }}
-          generate_release_notes: true
-          files: |
-            build/app/outputs/flutter-apk/app-release.apk
-            update.json
+          name: app-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
