@@ -32,14 +32,29 @@ jobs:
           grep -q 'usesCleartextTraffic' $M || \
             sed -i 's/<application/<application android:usesCleartextTraffic="true"/' $M
           sed -i 's/android:label="[^"]*"/android:label="مترجم الفيديو"/' $M
+          grep -q 'REQUEST_INSTALL_PACKAGES' $M || \
+            sed -i '0,/<application/s//<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"\/>\n    <application/' $M
+          grep -q 'fileprovider' $M || \
+            sed -i 's#</application>#    <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/></provider>\n    </application>#' $M
       - name: Copy custom native code
         run: |
           if [ -d native/android ]; then cp -r native/android/. android/; fi
       - name: Set app version from tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          sed -i "s/^version: .*/version: ${GITHUB_REF_NAME#v}+1/" pubspec.yaml
+          sed -i "s/^version: .*/version: ${GITHUB_REF_NAME#v}+${GITHUB_RUN_NUMBER}/" pubspec.yaml
       - run: flutter pub get
+      - name: Restore fixed signing key
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            mkdir -p ~/.android
+            echo "$KS" | base64 -d > ~/.android/debug.keystore
+            echo "Using fixed signing key"
+          else
+            echo "No signing secret found, using a random key"
+          fi
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:

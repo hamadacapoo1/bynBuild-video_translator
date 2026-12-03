@@ -3,9 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'package:path_provider/path_provider.dart';
 
 /// ⚠️ غيّر هذا السطر إلى مستودعك على GitHub بالشكل: اسم-الحساب/اسم-المستودع
 /// مثال: 'ahmed123/video_translator'
@@ -15,7 +16,7 @@ class UpdateInfo {
   UpdateInfo({required this.version, required this.notes, required this.url});
   final String version; // مثل 1.0.3
   final String notes;
-  final String url; // رابط ملف الـ APK (أو صفحة الإصدار إن لم يوجد APK)
+  final String url; // رابط التحميل المباشر لملف الـ APK
 }
 
 class UpdateChecker {
@@ -63,7 +64,8 @@ class UpdateChecker {
     final tag = (j['tag_name'] ?? '').toString();
     if (tag.isEmpty || !_isNewer(tag, current)) return null;
 
-    var url = (j['html_url'] ?? '').toString();
+    // رابط التحميل المباشر لملف الـ APK نفسه (وليس صفحة الإصدار)
+    String? url;
     final assets = j['assets'];
     if (assets is List) {
       for (final a in assets) {
@@ -72,6 +74,10 @@ class UpdateChecker {
           break;
         }
       }
+    }
+    if (url == null || url.isEmpty) {
+      throw 'الإصدار ${tag.replaceFirst(RegExp(r'^[vV]'), '')} منشور، لكن ملف التطبيق ما اتجهزش لسه '
+          '(البناء شغال على GitHub). جرّب بعد دقايق.';
     }
     return UpdateInfo(
       version: tag.replaceFirst(RegExp(r'^[vV]'), ''),
@@ -131,13 +137,124 @@ class UpdateChecker {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لاحقًا')),
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: i.url));
+              messenger.showSnackBar(const SnackBar(content: Text('تم نسخ رابط التحميل المباشر')));
+            },
+            child: const Text('نسخ الرابط'),
+          ),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('اخش حمّله')),
         ],
       ),
     );
-    if (go == true) {
-      final ok = await launchUrl(Uri.parse(i.url), mode: LaunchMode.externalApplication);
-      if (!ok) messenger.showSnackBar(const SnackBar(content: Text('تعذّر فتح رابط التحميل.')));
+    if (go == true && context.mounted) {
+      await _downloadAndInstall(context, i);
+    }
+  }
+
+  static const _ch = MethodChannel('audio_extractor');
+
+  /// يحمّل الـ APK داخل التطبيق مع شريط تقدّم، ثم يفتح شاشة التثبيت.
+  static Future<void> _downloadAndInstall(BuildContext context, UpdateInfo i) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/update_${i.version}.apk');
+
+    // إن كان الملف محمّلًا بالكامل من محاولة سابقة نستخدمه مباشرة
+    final cached = await file.exists() && await file.length() > 1024 * 1024;
+    if (!cached) {
+      final progress = ValueNotifier<double?>(null);
+      var cancelled = false;
+      if (!context.mounted) return;
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => PopScope(
+          canPop: false,
+          child: AlertDialog(
+            title: const Text('جارٍ تحميل التحديث'),
+            content: ValueListenableBuilder<double?>(
+              valueListenable: progress,
+              builder: (_, p, __) => Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  LinearProgressIndicator(value: p, minHeight: 6),
+                  const SizedBox(height: 10),
+                  Text(p == null ? '…' : '${(p * 100).round()}%'),
+                ],
+              ),
+            ),
+            actions: [TextButton(onPressed: () => cancelled = true, child: const Text('إلغاء'))],
+          ),
+        ),
+      );
+
+      final part = File('${file.path}.part');
+      String? error;
+      final client = http.Client();
+      try {
+        final req = http.Request('GET', Uri.parse(i.url))..headers['User-Agent'] = 'video_translator';
+        final resp = await client.send(req).timeout(const Duration(seconds: 30));
+        if (resp.statusCode != 200) {
+          error = 'تعذّر تحميل التحديث (رمز ${resp.statusCode}).';
+        } else {
+          final total = resp.contentLength;
+          final sink = part.openWrite();
+          var got = 0;
+          try {
+            await for (final c in resp.stream.timeout(const Duration(seconds: 30))) {
+              if (cancelled) break;
+              sink.add(c);
+              got += c.length;
+              progress.value = (total != null && total > 0) ? got / total : null;
+            }
+          } finally {
+            await sink.close();
+          }
+          if (cancelled) {
+            error = '';
+          } else if (total != null && total > 0 && got != total) {
+            error = 'التحميل ما اكتملش. جرّب تاني.';
+          } else {
+            await part.rename(file.path);
+          }
+        }
+      } on SocketException {
+        error = 'لا يوجد اتصال بالإنترنت.';
+      } on http.ClientException {
+        error = 'لا يوجد اتصال بالإنترنت.';
+      } on TimeoutException {
+        error = 'توقّف التحميل. تأكد من الاتصال وجرّب تاني.';
+      } catch (e) {
+        error = 'تعذّر تحميل التحديث.';
+      } finally {
+        client.close();
+      }
+      if (error != null) {
+        try {
+          if (await part.exists()) await part.delete();
+        } catch (_) {}
+      }
+      if (context.mounted) Navigator.of(context, rootNavigator: true).pop(); // إغلاق نافذة التقدّم
+      if (error != null) {
+        if (error.isNotEmpty) messenger.showSnackBar(SnackBar(content: Text(error)));
+        return;
+      }
+    }
+
+    try {
+      final r = await _ch.invokeMethod<String>('install_apk', {'path': file.path});
+      if (r == 'need_permission') {
+        messenger.showSnackBar(const SnackBar(
+          duration: Duration(seconds: 8),
+          content: Text('فعّل \"السماح من هذا المصدر\" لهذا التطبيق، ثم ارجع واضغط زرار التحديث تاني '
+              '(التحميل محفوظ ومش هيتعاد).'),
+        ));
+      }
+    } on PlatformException catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('تعذّر فتح شاشة التثبيت: ${e.message ?? e.code}')));
     }
   }
 }

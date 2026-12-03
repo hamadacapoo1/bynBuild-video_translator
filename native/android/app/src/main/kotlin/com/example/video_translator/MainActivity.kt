@@ -75,6 +75,43 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                     return@setMethodCallHandler
                 }
+                if (call.method == "install_apk") {
+                    try {
+                        val p = call.argument<String>("path") ?: ""
+                        val f = File(p).canonicalFile
+                        val base = cacheDir.canonicalFile
+                        if (!f.exists() || !f.path.startsWith(base.path + File.separator)) {
+                            result.error("APK", "ملف التحديث غير موجود", null)
+                            return@setMethodCallHandler
+                        }
+                        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                            val st = android.content.Intent(
+                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:$packageName")
+                            )
+                            st.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(st)
+                            result.success("need_permission")
+                            return@setMethodCallHandler
+                        }
+                        val b = android.net.Uri.Builder()
+                            .scheme("content")
+                            .authority("$packageName.fileprovider")
+                            .appendPath("updates")
+                        for (seg in f.relativeTo(base).path.split(File.separatorChar)) b.appendPath(seg)
+                        val it2 = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                        it2.setDataAndType(b.build(), "application/vnd.android.package-archive")
+                        it2.addFlags(
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        )
+                        startActivity(it2)
+                        result.success("ok")
+                    } catch (e: Throwable) {
+                        result.error("APK", e.message ?: e.javaClass.simpleName, null)
+                    }
+                    return@setMethodCallHandler
+                }
                 if (call.method == "save") {
                     val p = call.argument<String>("path") ?: ""
                     val n = call.argument<String>("name") ?: "video.mp4"
