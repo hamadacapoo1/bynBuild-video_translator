@@ -33,7 +33,7 @@ class App extends StatelessWidget {
       ],
       theme: ThemeData(
         useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF7C5CFF), brightness: Brightness.dark),
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFFE53935), brightness: Brightness.dark),
         scaffoldBackgroundColor: const Color(0xFF0D0E1A),
       ),
       home: const HomePage(),
@@ -158,7 +158,7 @@ class _HomePageState extends State<HomePage> {
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [Color(0xFF1B1446), Color(0xFF0D0E1A)],
+            colors: [Color(0xFF2E0C12), Color(0xFF0D0E1A)],
           ),
         ),
         child: SafeArea(
@@ -171,7 +171,7 @@ class _HomePageState extends State<HomePage> {
                   height: 48,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(16),
-                    gradient: const LinearGradient(colors: [Color(0xFF7C5CFF), Color(0xFF22D3EE)]),
+                    gradient: const LinearGradient(colors: [Color(0xFFE53935), Color(0xFFFF8A80)]),
                   ),
                   child: const Icon(Icons.translate_rounded, color: Colors.white),
                 ),
@@ -201,9 +201,9 @@ class _HomePageState extends State<HomePage> {
                       gradient: const LinearGradient(
                         begin: Alignment.topRight,
                         end: Alignment.bottomLeft,
-                        colors: [Color(0xFF7C5CFF), Color(0xFF4F46E5)],
+                        colors: [Color(0xFFE53935), Color(0xFFB71C1C)],
                       ),
-                      boxShadow: const [BoxShadow(color: Color(0x557C5CFF), blurRadius: 30, offset: Offset(0, 12))],
+                      boxShadow: const [BoxShadow(color: Color(0x55E53935), blurRadius: 30, offset: Offset(0, 12))],
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -238,7 +238,7 @@ class _HomePageState extends State<HomePage> {
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Row(children: [
-                  const Icon(Icons.language_rounded, color: Color(0xFF22D3EE)),
+                  const Icon(Icons.language_rounded, color: Color(0xFFFF8A80)),
                   const SizedBox(width: 12),
                   const Text('الترجمة إلى'),
                   const Spacer(),
@@ -272,7 +272,7 @@ class _HomePageState extends State<HomePage> {
                     ),
                     child: ListTile(
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                      leading: const Icon(Icons.play_circle_fill_rounded, color: Color(0xFF7C5CFF)),
+                      leading: const Icon(Icons.play_circle_fill_rounded, color: Color(0xFFE53935)),
                       title: Text(m['name'] ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
                       trailing: const Icon(Icons.chevron_left_rounded),
                       onTap: () => _open(m['path'] ?? '', m['name'] ?? ''),
