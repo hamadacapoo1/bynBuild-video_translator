@@ -49,7 +49,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   SharedPreferences? _prefs;
-  String _apiKey = kDefaultApiKey;
+  final String _apiKey = kDefaultApiKey;
   Lang _lang = kLangs.first;
   List<Map<String, String>> _recents = [];
   bool _picking = false;
@@ -72,7 +72,6 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     setState(() {
       _prefs = p;
-      _apiKey = p.getString('api_key_v2') ?? kDefaultApiKey;
       _lang = kLangs.firstWhere((l) => l.code == code, orElse: () => kLangs.first);
       _recents = rec;
     });
@@ -96,10 +95,6 @@ class _HomePageState extends State<HomePage> {
       _snack('الملف لم يعد موجودًا، اختره من جديد.');
       return;
     }
-    if (_apiKey.trim().isEmpty) {
-      _snack('أدخل مفتاح API من الإعدادات أولًا.');
-      return;
-    }
     _recents.removeWhere((m) => m['path'] == path);
     _recents.insert(0, {'path': path, 'name': name});
     if (_recents.length > 8) _recents = _recents.sublist(0, 8);
@@ -116,37 +111,45 @@ class _HomePageState extends State<HomePage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
   }
 
-  Future<void> _settings() async {
-    final c = TextEditingController(text: _apiKey);
-    final res = await showDialog<String>(
+  Future<bool> _confirm(String msg) async {
+    final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('الإعدادات'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('مفتاح API (Groq أو Google Gemini)'),
-            const SizedBox(height: 8),
-            TextField(
-              controller: c,
-              obscureText: true,
-              textDirection: TextDirection.ltr,
-              decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'gsk_… أو AIza…'),
-            ),
-          ],
-        ),
+        content: Text(msg),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, kDefaultApiKey), child: const Text('الافتراضي')),
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, c.text.trim()), child: const Text('حفظ')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('مسح')),
         ],
       ),
     );
-    if (res != null && res.isNotEmpty) {
-      await _prefs?.setString('api_key_v2', res);
-      if (mounted) setState(() => _apiKey = res);
+    return ok == true;
+  }
+
+  /// يحذف النسخة المؤقتة التي أنشأها منتقي الملفات (لا يمسّ الملف الأصلي).
+  Future<void> _deleteCopy(String? path) async {
+    if (path == null || !path.contains('/cache/')) return;
+    try {
+      final f = File(path);
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+  }
+
+  Future<void> _removeRecent(Map<String, String> m) async {
+    if (!await _confirm('مسح "${m['name'] ?? ''}" من القائمة؟')) return;
+    await _deleteCopy(m['path']);
+    _recents.remove(m);
+    await _prefs?.setStringList('recents', _recents.map(jsonEncode).toList());
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _clearRecents() async {
+    if (!await _confirm('مسح كل الفيديوهات من القائمة؟')) return;
+    for (final m in _recents) {
+      await _deleteCopy(m['path']);
     }
+    _recents = [];
+    await _prefs?.setStringList('recents', <String>[]);
+    if (mounted) setState(() {});
   }
 
   @override
@@ -186,7 +189,6 @@ class _HomePageState extends State<HomePage> {
                     ],
                   ),
                 ),
-                IconButton(onPressed: _settings, icon: const Icon(Icons.settings_rounded)),
               ]),
               const SizedBox(height: 28),
               Material(
@@ -261,7 +263,16 @@ class _HomePageState extends State<HomePage> {
               ),
               if (_recents.isNotEmpty) ...[
                 const SizedBox(height: 28),
-                Text('آخر ما شاهدته', style: t.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                Row(children: [
+                  Expanded(
+                    child: Text('آخر ما شاهدته', style: t.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                  ),
+                  TextButton.icon(
+                    onPressed: _clearRecents,
+                    icon: const Icon(Icons.delete_sweep_rounded, size: 20),
+                    label: const Text('مسح الكل'),
+                  ),
+                ]),
                 const SizedBox(height: 10),
                 for (final m in _recents)
                   Container(
@@ -274,7 +285,11 @@ class _HomePageState extends State<HomePage> {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                       leading: const Icon(Icons.play_circle_fill_rounded, color: Color(0xFFE53935)),
                       title: Text(m['name'] ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
-                      trailing: const Icon(Icons.chevron_left_rounded),
+                      trailing: IconButton(
+                        tooltip: 'مسح',
+                        icon: const Icon(Icons.delete_outline_rounded),
+                        onPressed: () => _removeRecent(m),
+                      ),
                       onTap: () => _open(m['path'] ?? '', m['name'] ?? ''),
                     ),
                   ),

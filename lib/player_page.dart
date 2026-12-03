@@ -1,5 +1,11 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import 'translator.dart';
@@ -26,6 +32,20 @@ class _PlayerPageState extends State<PlayerPage> {
 
   List<Cue> _cues = [];
   int _done = 0, _total = 0;
+  static const _bc = MethodChannel('video_burner');
+  bool _exporting = false;
+  Color _textColor = Colors.white;
+  Color _bgColor = Colors.black;
+  double _bgOpacity = 0.6;
+  static const _textColors = [
+    Colors.white, Color(0xFFFFEB3B), Color(0xFF4DD0E1), Color(0xFF69F0AE),
+    Color(0xFFFFA726), Color(0xFFFF5252), Colors.black,
+  ];
+  static const _bgColors = [
+    Colors.black, Color(0xFF263238), Color(0xFF0D47A1), Color(0xFFB71C1C),
+    Color(0xFF1B5E20), Colors.white,
+  ];
+  int _exportPct = 0;
   bool _busy = false, _started = false, _finished = false, _showSubs = true, _disposed = false;
   String? _error;
   double _fontSize = 24;
@@ -34,11 +54,19 @@ class _PlayerPageState extends State<PlayerPage> {
   void initState() {
     super.initState();
     _player.open(Media(widget.path));
+    _loadStyle();
+    _bc.setMethodCallHandler((call) async {
+      if (call.method == 'progress' && mounted) {
+        setState(() => _exportPct = (call.arguments as num).toInt());
+      }
+    });
   }
 
   @override
   void dispose() {
     _disposed = true;
+    if (_exporting) _bc.invokeMethod('cancel');
+    _bc.setMethodCallHandler(null);
     _tr.close();
     _player.dispose();
     super.dispose();
@@ -99,6 +127,160 @@ class _PlayerPageState extends State<PlayerPage> {
       title: widget.lang.native,
       language: widget.lang.code,
     ));
+  }
+
+  Future<void> _saveSrt() async {
+    var base = widget.name;
+    final dot = base.lastIndexOf('.');
+    if (dot > 0) base = base.substring(0, dot);
+    base = base.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    if (base.isEmpty) base = 'subtitles';
+    final bytes = Uint8List.fromList([0xEF, 0xBB, 0xBF, ...utf8.encode(buildSrt(_cues, false))]);
+    try {
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'حفظ ملف الترجمة',
+        fileName: '$base.srt',
+        type: FileType.custom,
+        allowedExtensions: ['srt'],
+        bytes: bytes,
+      );
+      if (path != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم حفظ ملف الترجمة ✓')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذّر حفظ الملف: $e')));
+      }
+    }
+  }
+
+  Future<void> _loadStyle() async {
+    final p = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _textColor = Color(p.getInt('sub_text') ?? Colors.white.toARGB32());
+      _bgColor = Color(p.getInt('sub_bg') ?? Colors.black.toARGB32());
+      _bgOpacity = p.getDouble('sub_op') ?? 0.6;
+    });
+  }
+
+  Future<void> _saveStyle() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setInt('sub_text', _textColor.toARGB32());
+    await p.setInt('sub_bg', _bgColor.toARGB32());
+    await p.setDouble('sub_op', _bgOpacity);
+  }
+
+  Widget _dots(List<Color> colors, Color selected, void Function(Color) onPick) {
+    return Wrap(
+      spacing: 10,
+      runSpacing: 10,
+      children: [
+        for (final c in colors)
+          GestureDetector(
+            onTap: () {
+              onPick(c);
+              _saveStyle();
+            },
+            child: Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: c,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: c.toARGB32() == selected.toARGB32() ? const Color(0xFFE53935) : Colors.white38,
+                  width: c.toARGB32() == selected.toARGB32() ? 3 : 1,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _styleCard() {
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('مظهر الترجمة', style: TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 14),
+          const Text('لون الترجمة', style: TextStyle(fontSize: 13)),
+          const SizedBox(height: 8),
+          _dots(_textColors, _textColor, (c) => setState(() => _textColor = c)),
+          const SizedBox(height: 16),
+          const Text('لون الخلفية', style: TextStyle(fontSize: 13)),
+          const SizedBox(height: 8),
+          _dots(_bgColors, _bgColor, (c) => setState(() => _bgColor = c)),
+          const SizedBox(height: 12),
+          Text('كثافة الخلفية: ${(_bgOpacity * 100).round()}%  (0% = شفافة تمامًا)',
+              style: const TextStyle(fontSize: 13)),
+          Slider(
+            value: _bgOpacity,
+            onChanged: (v) => setState(() => _bgOpacity = v),
+            onChangeEnd: (_) => _saveStyle(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _exportVideo() async {
+    var base = widget.name;
+    final dot = base.lastIndexOf('.');
+    if (dot > 0) base = base.substring(0, dot);
+    base = base.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    if (base.isEmpty) base = 'video';
+    await _player.pause();
+    setState(() {
+      _exporting = true;
+      _exportPct = 0;
+    });
+    String? msg;
+    try {
+      final where = await _bc.invokeMethod<String>('burn', {
+        'path': widget.path,
+        'name': '${base}_مترجم',
+        'textColor': _textColor.toARGB32(),
+        'bgColor': _bgColor.toARGB32(),
+        'bgOpacity': _bgOpacity,
+        'cues': _cues.map((c) => {'s': c.s, 'e': c.e, 't': c.t}).toList(),
+      });
+      msg = 'تم حفظ الفيديو في: $where';
+    } on PlatformException catch (e) {
+      if (e.code != 'CANCELLED') msg = 'تعذّر حفظ الفيديو: ${e.message}';
+    }
+    if (!mounted) return;
+    setState(() => _exporting = false);
+    if (msg != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 6)));
+    }
+  }
+
+  Widget _exportCard() {
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('جارٍ تجهيز الفيديو مع الترجمة… $_exportPct%', style: const TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: LinearProgressIndicator(minHeight: 6, value: _exportPct / 100),
+          ),
+          const SizedBox(height: 8),
+          Text('أبقِ التطبيق مفتوحًا حتى ينتهي الحفظ.',
+              style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12.5)),
+          const SizedBox(height: 8),
+          TextButton.icon(
+            onPressed: () => _bc.invokeMethod('cancel'),
+            icon: const Icon(Icons.close_rounded),
+            label: const Text('إلغاء'),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _card({required Widget child, Color? color}) => Container(
@@ -217,9 +399,12 @@ class _PlayerPageState extends State<PlayerPage> {
           style: TextStyle(
             fontSize: _fontSize,
             height: 1.35,
-            color: Colors.white,
+            color: _textColor,
             fontWeight: FontWeight.w600,
-            backgroundColor: const Color(0x99000000),
+            backgroundColor: _bgColor.withValues(alpha: _bgOpacity),
+            shadows: _bgOpacity < 0.5
+                ? const [Shadow(blurRadius: 4, color: Colors.black), Shadow(blurRadius: 8, color: Colors.black)]
+                : null,
           ),
           textAlign: TextAlign.center,
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 56),
@@ -244,6 +429,7 @@ class _PlayerPageState extends State<PlayerPage> {
               padding: const EdgeInsets.all(16),
               children: [
                 _status(),
+                if (_exporting) _exportCard(),
                 _card(
                   child: Column(
                     children: [
@@ -268,9 +454,35 @@ class _PlayerPageState extends State<PlayerPage> {
                           ),
                         ),
                       ]),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: _cues.isEmpty ? null : _saveSrt,
+                          icon: const Icon(Icons.save_alt_rounded),
+                          label: Text(_busy ? 'حفظ ما تُرجم حتى الآن (SRT)' : 'حفظ ملف الترجمة (SRT)'),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.tonalIcon(
+                          onPressed: (_busy || _cues.isEmpty || _exporting) ? null : _exportVideo,
+                          icon: const Icon(Icons.movie_creation_rounded),
+                          label: const Text('حفظ الفيديو مع الترجمة (MP4)'),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        _busy
+                            ? 'يُفعَّل حفظ الفيديو بعد اكتمال الترجمة. يُحفظ في مجلد Movies/VideoTranslator.'
+                            : 'تُحرق الترجمة على الصورة، ويستغرق ذلك وقتًا قريبًا من مدة الفيديو.',
+                        style: TextStyle(color: Colors.white.withValues(alpha: 0.5), fontSize: 12),
+                      ),
                     ],
                   ),
                 ),
+                _styleCard(),
               ],
             ),
           ),

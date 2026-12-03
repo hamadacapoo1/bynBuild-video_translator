@@ -1,15 +1,19 @@
 package com.example.video_translator
 
+import android.content.ContentValues
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -47,6 +51,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        setupBurn(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "audio_extractor")
             .setMethodCallHandler { call, result ->
                 if (call.method != "extract") {
@@ -68,6 +73,83 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
+    }
+
+    // ───────────── حفظ الفيديو مع الترجمة المحروقة ─────────────
+    @Volatile private var cancelBurn = false
+    private val burnWorker = Executors.newSingleThreadExecutor()
+    private lateinit var burnChannel: MethodChannel
+
+    private fun setupBurn(engine: FlutterEngine) {
+        burnChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "video_burner")
+        burnChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "cancel" -> {
+                    cancelBurn = true
+                    result.success(null)
+                }
+                "burn" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val name = call.argument<String>("name") ?: "video"
+                    val raw = call.argument<List<Map<String, Any>>>("cues") ?: emptyList()
+                    val textColor = call.argument<Number>("textColor")?.toInt() ?: -1
+                    val bgColor = call.argument<Number>("bgColor")?.toInt() ?: -16777216
+                    val bgAlpha = (((call.argument<Number>("bgOpacity")?.toDouble() ?: 0.67) * 255).toInt()).coerceIn(0, 255)
+                    cancelBurn = false
+                    burnWorker.execute {
+                        val tmp = File(cacheDir, "burn_out.mp4")
+                        try {
+                            val cues = raw.map {
+                                BurnCue(
+                                    ((it["s"] as Number).toDouble() * 1_000_000).toLong(),
+                                    ((it["e"] as Number).toDouble() * 1_000_000).toLong(),
+                                    it["t"] as String,
+                                )
+                            }
+                            var last = -1
+                            VideoBurner(path, tmp.absolutePath, cues, { p ->
+                                if (p != last) {
+                                    last = p
+                                    ui.post { burnChannel.invokeMethod("progress", p) }
+                                }
+                            }, { cancelBurn }, textColor, bgColor, bgAlpha).run()
+                            val where = publish(tmp, "$name.mp4")
+                            ui.post { result.success(where) }
+                        } catch (e: BurnCancelled) {
+                            ui.post { result.error("CANCELLED", "cancelled", null) }
+                        } catch (e: Throwable) {
+                            ui.post { result.error("FAIL", e.message ?: e.javaClass.simpleName, null) }
+                        } finally {
+                            tmp.delete()
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    /** ينسخ الفيديو الناتج إلى مجلد Movies/VideoTranslator ويعيد وصف المكان. */
+    private fun publish(src: File, name: String): String {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val cv = ContentValues()
+            cv.put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            cv.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/VideoTranslator")
+            cv.put(MediaStore.Video.Media.IS_PENDING, 1)
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+                ?: throw IllegalStateException("تعذّر إنشاء الملف في المعرض")
+            contentResolver.openOutputStream(uri)!!.use { o -> src.inputStream().use { it.copyTo(o) } }
+            val done = ContentValues()
+            done.put(MediaStore.Video.Media.IS_PENDING, 0)
+            contentResolver.update(uri, done, null, null)
+            return "Movies/VideoTranslator/$name"
+        }
+        val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
+        dir.mkdirs()
+        val f = File(dir, name)
+        src.copyTo(f, overwrite = true)
+        return f.absolutePath
     }
 
     private fun header(dataLen: Long, rate: Int): ByteArray {
@@ -114,7 +196,7 @@ class MainActivity : FlutterActivity() {
                     codec = c; format = f; track = i
                     break
                 } catch (e: Exception) {
-                    try { c?.release() } catch (_: Exception) {}
+                    try { c?.release() } catch (ignored: Exception) {}
                 }
             }
             val dec = codec ?: throw IllegalStateException("no decoder for audio codec")
@@ -219,10 +301,10 @@ class MainActivity : FlutterActivity() {
             file.write(header(sink.bytes, target))
             return totalUs / 1_000_000.0
         } finally {
-            try { codec?.stop() } catch (_: Exception) {}
-            try { codec?.release() } catch (_: Exception) {}
-            try { ex.release() } catch (_: Exception) {}
-            try { file.close() } catch (_: Exception) {}
+            try { codec?.stop() } catch (ignored: Exception) {}
+            try { codec?.release() } catch (ignored: Exception) {}
+            try { ex.release() } catch (ignored: Exception) {}
+            try { file.close() } catch (ignored: Exception) {}
         }
     }
 }

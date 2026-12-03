@@ -7,7 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
-/// المفتاح الافتراضي (Groq) - يمكن تغييره من الإعدادات داخل التطبيق.
+/// مفتاح API المدمج في التطبيق (Groq). لتغييره عدّل القيمة أدناه ثم أعد البناء.
 const kDefaultApiKey = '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';
 
 /// طول المقطع الصوتي الذي يُترجم في كل طلب (بالثواني).
@@ -292,7 +292,7 @@ class Translator {
         _modelIdx = 0;
         continue;
       }
-      throw TranslateException('مفتاح API غير صالح أو غير مفعّل. عدّله من الإعدادات.\n$keyErr');
+      throw TranslateException('مفتاح API غير صالح أو غير مفعّل.\n$keyErr');
     }
     if (quota) {
       throw TranslateException('تم تجاوز حدّ الاستخدام المسموح لمفتاح API. انتظر قليلًا ثم اضغط إعادة المحاولة.');
@@ -311,7 +311,7 @@ class Translator {
   String _utf(http.Response r) => utf8.decode(r.bodyBytes, allowMalformed: true);
 
   TranslateException _groqError(int code, String msg) {
-    if (code == 401) return TranslateException('مفتاح Groq غير صالح. عدّله من الإعدادات.\n($msg)');
+    if (code == 401) return TranslateException('مفتاح Groq غير صالح أو منتهي.\n($msg)');
     if (code == 413) return TranslateException('مقطع الصوت أكبر من المسموح به لدى Groq.');
     if (code == 429) {
       return TranslateException(
