@@ -234,7 +234,37 @@ class UpdateChecker {
 
     try {
       final r = await _ch.invokeMethod<String>('install_apk', {'path': file.path});
-      if (r == 'need_permission') {
+      if (r == 'signature_mismatch' && context.mounted) {
+        // لا نبقي ملف التحديث: لن يُقبل فوق هذه النسخة
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('التوقيع مختلف'),
+            content: const Text(
+              'ملف التحديث موقَّع بمفتاح مختلف عن النسخة المثبّتة حاليًا، ولهذا يرفض أندرويد التحديث فوقها.\n\n'
+              'الحل (مرة واحدة فقط):\n'
+              '1) احفظ ما تحتاجه من الترجمات كملفات SRT، فمسح التطبيق يمسح سجله.\n'
+              '2) امسح النسخة القديمة ثم ثبّت التحديث.\n'
+              '3) بعدها تتحدث التحديثات القادمة فوق بعضها بشرط أن يكون مفتاح التوقيع في GitHub ثابتًا '
+              '(Secret باسم ANDROID_KEYSTORE_BASE64).',
+              style: TextStyle(height: 1.6),
+            ),
+            actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('حسنًا'))],
+          ),
+        );
+      } else if (r == 'downgrade') {
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+        messenger.showSnackBar(const SnackBar(
+          duration: Duration(seconds: 8),
+          content: Text('رقم البناء في ملف التحديث أقدم من المثبّت حاليًا، فيرفضه أندرويد. '
+              'ابنِ إصدارًا جديدًا من GitHub (Tag جديد) ثم حدّث.'),
+        ));
+      } else if (r == 'need_permission') {
         messenger.showSnackBar(const SnackBar(
           duration: Duration(seconds: 8),
           content: Text('فعّل \"السماح من هذا المصدر\" لهذا التطبيق، ثم ارجع واضغط زرار التحديث تاني '

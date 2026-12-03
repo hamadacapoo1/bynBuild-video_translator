@@ -47,6 +47,41 @@ private class WavSink(private val file: RandomAccessFile) {
 }
 
 class MainActivity : FlutterActivity() {
+    /** بصمات SHA-256 لشهادات توقيع حزمة (مثبّتة أو ملف APK). */
+    private fun certSet(info: android.content.pm.PackageInfo?, history: Boolean): Set<String> {
+        if (info == null) return emptySet()
+        val arr: Array<android.content.pm.Signature>? = if (Build.VERSION.SDK_INT >= 28) {
+            val si = info.signingInfo
+            if (si == null) null else if (history) si.signingCertificateHistory else si.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return arr?.map { sg -> md.digest(sg.toByteArray()).joinToString("") { b -> "%02X".format(b) } }?.toSet()
+            ?: emptySet()
+    }
+
+    /** يفحص ملف التحديث قبل التثبيت: "signature_mismatch" أو "downgrade" أو null إن كان سليمًا. */
+    private fun checkUpdateApk(path: String): String? {
+        return try {
+            val flags = if (Build.VERSION.SDK_INT >= 28) android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+            else @Suppress("DEPRECATION") android.content.pm.PackageManager.GET_SIGNATURES
+            val neu = packageManager.getPackageArchiveInfo(path, flags) ?: return null
+            val cur = packageManager.getPackageInfo(packageName, flags)
+            val newCerts = certSet(neu, false)
+            val curCerts = certSet(cur, true)
+            if (newCerts.isNotEmpty() && curCerts.isNotEmpty() && newCerts.intersect(curCerts).isEmpty()) {
+                return "signature_mismatch"
+            }
+            val newCode: Long = if (Build.VERSION.SDK_INT >= 28) neu.longVersionCode else @Suppress("DEPRECATION") neu.versionCode.toLong()
+            val curCode: Long = if (Build.VERSION.SDK_INT >= 28) cur.longVersionCode else @Suppress("DEPRECATION") cur.versionCode.toLong()
+            if (newCode < curCode) "downgrade" else null
+        } catch (e: Throwable) {
+            null // لو تعذّر الفحص نترك أندرويد يقرر
+        }
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
     private val muxWorker = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
@@ -92,6 +127,11 @@ class MainActivity : FlutterActivity() {
                             st.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                             startActivity(st)
                             result.success("need_permission")
+                            return@setMethodCallHandler
+                        }
+                        val bad = checkUpdateApk(f.path)
+                        if (bad != null) {
+                            result.success(bad)
                             return@setMethodCallHandler
                         }
                         val b = android.net.Uri.Builder()
