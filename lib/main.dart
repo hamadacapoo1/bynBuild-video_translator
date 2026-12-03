@@ -9,9 +9,12 @@ import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'browser_page.dart';
+import 'history.dart';
 import 'instagram.dart';
 import 'link_download.dart';
 import 'player_page.dart';
+import 'queue_manager.dart';
+import 'queue_page.dart';
 import 'translator.dart';
 import 'updater.dart';
 
@@ -76,6 +79,7 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     _load();
+    QueueManager.I.load();
   }
 
   Future<void> _load() async {
@@ -204,7 +208,7 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Future<void> _fromLink({bool saveOnly = false}) async {
+  Future<void> _fromLink({bool saveOnly = false, bool toQueue = false}) async {
     var direct = _directCtrl.text.trim();
     if (direct.isEmpty && _looksIg(_linkCtrl.text)) {
       // رابط إنستجرام: نستخرج الرابط المباشر أولًا (وقد يطلب تسجيل الدخول)
@@ -279,6 +283,13 @@ class _HomePageState extends State<HomePage> {
         } catch (e) {
           _snack('تعذّر حفظ الفيديو: $e');
         }
+      } else if (toQueue) {
+        _linkCtrl.clear();
+        _igPrompted = false;
+        _directCtrl.clear();
+        setState(() => _options = []);
+        final n = await QueueManager.I.add([(path: r.path, name: r.name)], _lang);
+        _snack(n > 0 ? 'أُضيف الفيديو لطابور الترجمة ✓' : 'هذا الفيديو موجود في الطابور بالفعل.');
       } else {
         _linkCtrl.clear();
         _igPrompted = false;
@@ -492,6 +503,15 @@ class _HomePageState extends State<HomePage> {
             SizedBox(
               width: double.infinity,
               child: OutlinedButton.icon(
+                onPressed: _extracting ? null : () => _fromLink(toQueue: true),
+                icon: const Icon(Icons.playlist_add_rounded),
+                label: const Text('حمّل وأضف لطابور الترجمة'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
                 onPressed: _extracting ? null : () => _fromLink(saveOnly: true),
                 icon: const Icon(Icons.save_alt_rounded),
                 label: const Text('تحميل الفيديو بدون ترجمة'),
@@ -557,6 +577,78 @@ class _HomePageState extends State<HomePage> {
           ]),
         ),
       ),
+    );
+  }
+
+  Widget _navCard({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+    Widget? badge,
+  }) {
+    final t = Theme.of(context).textTheme;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: onTap,
+        child: Ink(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            color: Colors.white.withValues(alpha: 0.06),
+            border: Border.all(color: const Color(0x33FF8A80)),
+          ),
+          child: Row(children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                  color: const Color(0xFFE53935).withValues(alpha: 0.25), shape: BoxShape.circle),
+              child: Icon(icon, color: const Color(0xFFFF8A80)),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: t.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                  Text(subtitle, style: t.bodySmall?.copyWith(color: Colors.white60)),
+                ],
+              ),
+            ),
+            if (badge != null) badge,
+            const Icon(Icons.chevron_left_rounded, color: Colors.white54),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _queueCard() {
+    return ListenableBuilder(
+      listenable: QueueManager.I,
+      builder: (context, _) {
+        final q = QueueManager.I;
+        final active = q.waitingCount;
+        final sub = q.items.isEmpty
+            ? 'أضف عدة فيديوهات وتُترجم واحدًا بعد الآخر'
+            : q.isRunning
+                ? 'يعمل الآن • $active بالانتظار • ${q.doneCount} اكتملت'
+                : '$active بالانتظار • ${q.doneCount} اكتملت${q.errorCount > 0 ? ' • ${q.errorCount} فشلت' : ''}';
+        return _navCard(
+          icon: Icons.queue_play_next_rounded,
+          title: 'طابور الترجمة',
+          subtitle: sub,
+          badge: q.isRunning
+              ? const Padding(
+                  padding: EdgeInsetsDirectional.only(end: 8),
+                  child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2.5)),
+                )
+              : null,
+          onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => QueuePage(lang: _lang))),
+        );
+      },
     );
   }
 
@@ -711,6 +803,15 @@ class _HomePageState extends State<HomePage> {
               _linkCard(t),
               const SizedBox(height: 16),
               _browserCard(t),
+              const SizedBox(height: 16),
+              _queueCard(),
+              const SizedBox(height: 16),
+              _navCard(
+                icon: Icons.history_rounded,
+                title: 'السجل والمساحة',
+                subtitle: 'الترجمات المحفوظة، حذفها، وتفريغ الملفات المؤقتة',
+                onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryPage())),
+              ),
               const SizedBox(height: 16),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),

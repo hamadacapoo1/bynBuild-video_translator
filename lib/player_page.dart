@@ -1,5 +1,5 @@
-import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:async';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +8,8 @@ import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import 'queue_manager.dart';
+import 'subtitles.dart';
 import 'translator.dart';
 
 class PlayerPage extends StatefulWidget {
@@ -50,11 +52,21 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _error;
   double _fontSize = 24;
 
+  // مزامنة الترجمة (ثوانٍ): موجب = تأخير الترجمة، سالب = تقديمها. تُحفظ لكل فيديو.
+  double _offset = 0;
+  String? _videoId;
+  Timer? _applyTimer;
+  bool _imported = false, _importing = false;
+  late bool _rtl = widget.lang.rtl;
+  int _qSeen = -1;
+
   @override
   void initState() {
     super.initState();
     _player.open(Media(widget.path));
     _loadStyle();
+    _autoLoad();
+    QueueManager.I.addListener(_onQueue);
     _bc.setMethodCallHandler((call) async {
       if (call.method == 'progress' && mounted) {
         setState(() => _exportPct = (call.arguments as num).toInt());
@@ -65,6 +77,8 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _disposed = true;
+    _applyTimer?.cancel();
+    QueueManager.I.removeListener(_onQueue);
     if (_exporting) _bc.invokeMethod('cancel');
     _bc.setMethodCallHandler(null);
     _tr.close();
@@ -73,6 +87,11 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _start() async {
+    if (QueueManager.I.isActivePath(widget.path)) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('هذا الفيديو في طابور الترجمة؛ ستظهر ترجمته هنا تباعًا أثناء عمل الطابور.')));
+      return;
+    }
     setState(() {
       _busy = true;
       _started = true;
@@ -82,6 +101,7 @@ class _PlayerPageState extends State<PlayerPage> {
       await _tr.run(
         path: widget.path,
         lang: widget.lang,
+        name: widget.name,
         cancelled: () => _disposed,
         onProgress: (cues, done, total) {
           if (_disposed) return;
@@ -118,39 +138,178 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _applySubs() async {
     if (_disposed || _cues.isEmpty) return;
-    if (!_showSubs) {
+    final shifted = shiftCues(_cues, _offset);
+    if (!_showSubs || shifted.isEmpty) {
       await _player.setSubtitleTrack(SubtitleTrack.no());
       return;
     }
     await _player.setSubtitleTrack(SubtitleTrack.data(
-      buildSrt(_cues, widget.lang.rtl),
+      buildSrt(shifted, _rtl),
       title: widget.lang.native,
       language: widget.lang.code,
     ));
   }
 
-  Future<void> _saveSrt() async {
-    var base = widget.name;
-    final dot = base.lastIndexOf('.');
-    if (dot > 0) base = base.substring(0, dot);
-    base = base.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
-    if (base.isEmpty) base = 'subtitles';
-    final bytes = Uint8List.fromList([0xEF, 0xBB, 0xBF, ...utf8.encode(buildSrt(_cues, false))]);
+  /// يحمّل الترجمة المحفوظة (مستوردة أو مترجمة) وإزاحة التوقيت المحفوظة لهذا الفيديو.
+  Future<void> _autoLoad() async {
     try {
-      final path = await FilePicker.platform.saveFile(
-        dialogTitle: 'حفظ ملف الترجمة',
-        fileName: '$base.srt',
-        type: FileType.custom,
-        allowedExtensions: ['srt'],
-        bytes: bytes,
+      final id = await TrCache.idOf(widget.path);
+      final prefs = await SharedPreferences.getInstance();
+      _videoId = id;
+      final off = prefs.getDouble('off_$id') ?? 0;
+      var d = await TrCache.read(await TrCache.file(widget.path, '', imported: true));
+      var imported = d != null && d.cues.isNotEmpty;
+      if (!imported) d = await TrCache.read(await TrCache.file(widget.path, widget.lang.code));
+      if (_disposed || !mounted) return;
+      if (d == null || d.cues.isEmpty) {
+        if (off != 0) setState(() => _offset = off);
+        return;
+      }
+      final data = d;
+      setState(() {
+        _offset = off;
+        _cues = data.cues;
+        _imported = imported;
+        _rtl = imported ? looksRtl(data.cues) : widget.lang.rtl;
+        if (imported || data.complete) {
+          _started = true;
+          _finished = true;
+          _done = 1;
+          _total = 1;
+        }
+      });
+      _applySubs();
+    } catch (_) {}
+  }
+
+  /// يتابع الطابور: إن كان هذا الفيديو يُترجم فيه نحدّث الترجمة المعروضة من الملف المحفوظ.
+  Future<void> _onQueue() async {
+    if (_disposed || !mounted || _busy || _imported) return;
+    final it = QueueManager.I.byPath(widget.path);
+    if (it == null || it.langCode != widget.lang.code) return;
+    setState(() {});
+    final key = it.status == QStatus.done ? 100000 + it.done : it.done;
+    if (key == _qSeen) return;
+    _qSeen = key;
+    final d = await TrCache.read(await TrCache.file(widget.path, widget.lang.code));
+    if (d == null || _disposed || !mounted) return;
+    setState(() {
+      _cues = d.cues;
+      if (d.complete) {
+        _started = true;
+        _finished = true;
+        _done = 1;
+        _total = 1;
+      }
+    });
+    _applySubs();
+  }
+
+  void _bump(double delta) {
+    final v = (_offset + delta).clamp(-120.0, 120.0);
+    setState(() => _offset = double.parse(v.toStringAsFixed(1)));
+    _saveOffset();
+    _applyTimer?.cancel();
+    _applyTimer = Timer(const Duration(milliseconds: 250), _applySubs);
+  }
+
+  void _resetOffset() {
+    setState(() => _offset = 0);
+    _saveOffset();
+    _applySubs();
+  }
+
+  Future<void> _saveOffset() async {
+    final id = _videoId;
+    if (id == null) return;
+    final p = await SharedPreferences.getInstance();
+    if (_offset == 0) {
+      await p.remove('off_$id');
+    } else {
+      await p.setDouble('off_$id', _offset);
+    }
+  }
+
+  Future<void> _importSrt() async {
+    if (_busy || _importing) return;
+    setState(() => _importing = true);
+    try {
+      final r = await FilePicker.platform.pickFiles(type: FileType.any, allowMultiple: false);
+      final f = r?.files.single;
+      if (f == null) return;
+      final bytes = f.bytes ?? (f.path != null ? await File(f.path!).readAsBytes() : null);
+      if (bytes == null) {
+        _snack('تعذّر قراءة الملف.');
+        return;
+      }
+      final cues = parseSubtitles(decodeSubtitleBytes(bytes));
+      if (cues.isEmpty) {
+        _snack('لم أجد ترجمة صالحة في هذا الملف. اختر ملف SRT أو VTT.');
+        return;
+      }
+      await TrCache.write(
+        await TrCache.file(widget.path, '', imported: true),
+        cues: cues,
+        done: 1,
+        total: 1,
+        name: widget.name,
+        path: widget.path,
+        lang: '',
+        kind: 'imported',
       );
-      if (path != null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم حفظ ملف الترجمة ✓')));
-      }
+      if (_disposed || !mounted) return;
+      setState(() {
+        _cues = cues;
+        _imported = true;
+        _started = true;
+        _finished = true;
+        _done = 1;
+        _total = 1;
+        _error = null;
+        _showSubs = true;
+        _rtl = looksRtl(cues);
+        _offset = 0;
+      });
+      _saveOffset();
+      _applySubs();
+      _snack('تم استيراد ${cues.length} سطر ✓ — اضبط التوقيت من بطاقة "مزامنة الترجمة" إن لزم.');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذّر حفظ الملف: $e')));
-      }
+      _snack('تعذّر استيراد الملف: $e');
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
+  }
+
+  Future<void> _removeImported() async {
+    try {
+      final f = await TrCache.file(widget.path, '', imported: true);
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+    await _player.setSubtitleTrack(SubtitleTrack.no());
+    if (!mounted) return;
+    setState(() {
+      _cues = [];
+      _imported = false;
+      _started = false;
+      _finished = false;
+      _done = 0;
+      _total = 0;
+      _rtl = widget.lang.rtl;
+    });
+    _autoLoad();
+  }
+
+  void _snack(String m) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m), duration: const Duration(seconds: 5)));
+  }
+
+  Future<void> _saveSrt() async {
+    try {
+      final path = await saveSrtFile(widget.name, shiftCues(_cues, _offset));
+      if (path != null) _snack('تم حفظ ملف الترجمة ✓');
+    } catch (e) {
+      _snack('تعذّر حفظ الملف: $e');
     }
   }
 
@@ -245,7 +404,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'textColor': _textColor.toARGB32(),
         'bgColor': _bgColor.toARGB32(),
         'bgOpacity': _bgOpacity,
-        'cues': _cues.map((c) => {'s': c.s, 'e': c.e, 't': c.t}).toList(),
+        'cues': shiftCues(_cues, _offset).map((c) => {'s': c.s, 'e': c.e, 't': c.t}).toList(),
       });
       msg = 'تم حفظ الفيديو في: $where';
     } on PlatformException catch (e) {
@@ -256,6 +415,56 @@ class _PlayerPageState extends State<PlayerPage> {
     if (msg != null) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 6)));
     }
+  }
+
+  Widget _syncCard() {
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('مزامنة الترجمة', style: TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 12),
+          Row(children: [
+            Expanded(
+              child: FilledButton.tonalIcon(
+                onPressed: _cues.isEmpty ? null : () => _bump(-0.5),
+                icon: const Icon(Icons.fast_rewind_rounded, size: 20),
+                label: const Text('تقديم 0.5ث'),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Text(
+                '${fmtOffset(_offset)} ث',
+                textDirection: TextDirection.ltr,
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 16,
+                  color: _offset == 0 ? Colors.white : const Color(0xFFFFCA28),
+                ),
+              ),
+            ),
+            Expanded(
+              child: FilledButton.tonalIcon(
+                onPressed: _cues.isEmpty ? null : () => _bump(0.5),
+                icon: const Icon(Icons.fast_forward_rounded, size: 20),
+                label: const Text('تأخير 0.5ث'),
+              ),
+            ),
+          ]),
+          const SizedBox(height: 6),
+          Row(children: [
+            Expanded(
+              child: Text(
+                'لو الترجمة تظهر قبل الكلام اضغط «تأخير»، ولو تظهر بعده اضغط «تقديم». يُحفظ الضبط لهذا الفيديو.',
+                style: TextStyle(color: Colors.white.withValues(alpha: 0.55), fontSize: 12, height: 1.5),
+              ),
+            ),
+            TextButton(onPressed: _offset == 0 ? null : _resetOffset, child: const Text('إعادة ضبط')),
+          ]),
+        ],
+      ),
+    );
   }
 
   Widget _exportCard() {
@@ -293,7 +502,48 @@ class _PlayerPageState extends State<PlayerPage> {
         child: child,
       );
 
+  Widget _queueStatus(QItem qi) {
+    final pct = qi.progress == null ? null : (qi.progress! * 100).round();
+    return _card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            const Icon(Icons.queue_play_next_rounded, color: Color(0xFFFF8A80)),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                qi.status == QStatus.running
+                    ? 'يُترجم الآن ضمن طابور الترجمة${pct == null ? '…' : ' ($pct%)'}'
+                    : 'هذا الفيديو بانتظار دوره في طابور الترجمة',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+          ]),
+          if (qi.status == QStatus.running) ...[
+            const SizedBox(height: 12),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: LinearProgressIndicator(minHeight: 6, value: qi.progress),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Text('يمكنك المشاهدة الآن، وتظهر الترجمة هنا تباعًا كلما اكتمل جزء.',
+              style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12.5)),
+        ],
+      ),
+    );
+  }
+
   Widget _status() {
+    final qi = QueueManager.I.byPath(widget.path);
+    if (!_busy &&
+        !_imported &&
+        qi != null &&
+        qi.langCode == widget.lang.code &&
+        (qi.status == QStatus.running || qi.status == QStatus.waiting)) {
+      return _queueStatus(qi);
+    }
     if (!_started && _error == null) {
       return _card(
         child: Column(
@@ -301,13 +551,27 @@ class _PlayerPageState extends State<PlayerPage> {
           children: [
             Text('ترجمة هذا الفيديو إلى ${widget.lang.native}',
                 style: const TextStyle(fontWeight: FontWeight.w600)),
+            if (_cues.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text('تمّت ترجمة جزء منه سابقًا (${_cues.length} سطر) — يمكنك الاستكمال دون إعادة ما تُرجم.',
+                  style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12.5, height: 1.5)),
+            ],
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
                 onPressed: _start,
                 icon: const Icon(Icons.translate_rounded),
-                label: const Text('ترجم الفيديو'),
+                label: Text(_cues.isNotEmpty ? 'استكمال الترجمة' : 'ترجم الفيديو'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: _importing ? null : _importSrt,
+                icon: const Icon(Icons.subtitles_rounded),
+                label: const Text('أو استورد ملف ترجمة جاهز (SRT)'),
               ),
             ),
           ],
@@ -381,10 +645,15 @@ class _PlayerPageState extends State<PlayerPage> {
         const SizedBox(width: 10),
         Expanded(
           child: Text(
-            empty ? 'لم أجد كلامًا مسموعًا في هذا الفيديو.' : 'اكتملت الترجمة (100%) إلى ${widget.lang.native}.',
+            empty
+                ? 'لم أجد كلامًا مسموعًا في هذا الفيديو.'
+                : _imported
+                    ? 'ترجمة مستوردة من ملف (${_cues.length} سطر).'
+                    : 'اكتملت الترجمة (100%) إلى ${widget.lang.native}.',
             style: const TextStyle(fontWeight: FontWeight.w600),
           ),
         ),
+        if (_imported) TextButton(onPressed: _removeImported, child: const Text('إزالة')),
       ]),
     );
   }
@@ -472,6 +741,15 @@ class _PlayerPageState extends State<PlayerPage> {
                       SizedBox(
                         width: double.infinity,
                         child: OutlinedButton.icon(
+                          onPressed: (_busy || _importing) ? null : _importSrt,
+                          icon: const Icon(Icons.upload_file_rounded),
+                          label: const Text('استيراد ملف ترجمة (SRT / VTT)'),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
                           onPressed: _cues.isEmpty ? null : _saveSrt,
                           icon: const Icon(Icons.save_alt_rounded),
                           label: Text(_busy ? 'حفظ ما تُرجم حتى الآن (SRT)' : 'حفظ ملف الترجمة (SRT)'),
@@ -496,6 +774,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     ],
                   ),
                 ),
+                if (_cues.isNotEmpty) _syncCard(),
                 _styleCard(),
               ],
             ),

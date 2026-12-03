@@ -65,6 +65,84 @@ class TranslateException implements Exception {
   String toString() => message;
 }
 
+/// ترجمة محفوظة لفيديو (ملف JSON داخل مجلد التطبيق).
+class TrData {
+  TrData({
+    required this.cues,
+    required this.done,
+    required this.total,
+    this.name,
+    this.path,
+    this.lang,
+    this.kind,
+  });
+  final List<Cue> cues;
+  final int done;
+  final double total;
+  final String? name, path, lang, kind;
+
+  /// الترجمة المستوردة تُعدّ مكتملة دائمًا؛ والمترجمة تكتمل عند تغطية كل مدة الفيديو.
+  bool get complete => kind == 'imported' || (total > 0 && done * kChunkSec >= total);
+}
+
+/// قراءة/كتابة ملفات الترجمة المحفوظة (يستعملها المشغّل والطابور وشاشة السجل).
+class TrCache {
+  static String baseOf(String path) {
+    var base = path.split('/').last.replaceAll(RegExp(r'[^A-Za-z0-9]'), '_');
+    if (base.length > 40) base = base.substring(0, 40);
+    return base;
+  }
+
+  /// معرّف الفيديو (اسم مختصر + الحجم)، ويلزم وجود الملف.
+  static Future<String> idOf(String path) async => '${baseOf(path)}_${await File(path).length()}';
+
+  static Future<File> file(String path, String langCode, {bool imported = false}) async {
+    final docs = await getApplicationDocumentsDirectory();
+    final id = await idOf(path);
+    return File(imported ? '${docs.path}/imp_$id.json' : '${docs.path}/tr_${id}_${langCode}_$kChunkSec.json');
+  }
+
+  static Future<TrData?> read(File f) async {
+    try {
+      if (!await f.exists()) return null;
+      final m = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      return TrData(
+        cues: (m['cues'] as List).map((e) => Cue.fromJson(e as Map<String, dynamic>)).toList(),
+        done: (m['done'] as num).toInt(),
+        total: (m['total'] as num).toDouble(),
+        name: m['name'] as String?,
+        path: m['path'] as String?,
+        lang: m['lang'] as String?,
+        kind: m['kind'] as String?,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> write(
+    File f, {
+    required List<Cue> cues,
+    required int done,
+    required double total,
+    String? name,
+    String? path,
+    String? lang,
+    String kind = 'translated',
+  }) {
+    return f.writeAsString(jsonEncode({
+      'total': total,
+      'done': done,
+      'cues': cues.map((c) => c.toJson()).toList(),
+      'name': name,
+      'path': path,
+      'lang': lang,
+      'kind': kind,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    }));
+  }
+}
+
 String _p(int v, [int w = 2]) => v.toString().padLeft(w, '0');
 
 String _ts(double sec) {
@@ -103,6 +181,9 @@ class Translator {
   static const _ch = MethodChannel('audio_extractor');
   static int _modelIdx = 0;
 
+  /// ملفات الترجمة الجاري العمل عليها الآن (تمنع ترجمة الفيديو نفسه مرتين في وقت واحد).
+  static final Set<String> _busy = {};
+
   void close() => _client.close();
 
   /// يستخرج الصوت مقطعًا مقطعًا ويترجمه عبر Gemini، ويحفظ التقدم لاستكماله لاحقًا.
@@ -111,13 +192,10 @@ class Translator {
     required Lang lang,
     required bool Function() cancelled,
     required void Function(List<Cue> cues, int done, int total) onProgress,
+    String? name,
   }) async {
-    final docs = await getApplicationDocumentsDirectory();
     final tmp = await getTemporaryDirectory();
-    final size = await File(path).length();
-    var base = path.split('/').last.replaceAll(RegExp(r'[^A-Za-z0-9]'), '_');
-    if (base.length > 40) base = base.substring(0, 40);
-    final cache = File('${docs.path}/tr_${base}_${size}_${lang.code}_$kChunkSec.json');
+    final cache = await TrCache.file(path, lang.code);
 
     final cues = <Cue>[];
     var done = 0;
@@ -137,7 +215,10 @@ class Translator {
     int chunks() => total > 0 ? (total / kChunkSec).ceil() : 0;
     if (done > 0) onProgress(List.of(cues), done, chunks());
 
-    final wavPath = '${tmp.path}/vt_chunk.wav';
+    if (!_busy.add(cache.path)) {
+      throw TranslateException('هذا الفيديو قيد الترجمة بالفعل (في الطابور أو في شاشة أخرى).');
+    }
+    final wavPath = '${tmp.path}/vt_chunk_${cache.path.hashCode.abs()}.wav';
     try {
       while (true) {
         if (cancelled()) return;
@@ -173,14 +254,19 @@ class Translator {
         }
         done++;
         cues.sort((a, b) => a.s.compareTo(b.s));
-        await cache.writeAsString(jsonEncode({
-          'total': total,
-          'done': done,
-          'cues': cues.map((c) => c.toJson()).toList(),
-        }));
+        await TrCache.write(
+          cache,
+          cues: cues,
+          done: done,
+          total: total,
+          name: name ?? path.split('/').last,
+          path: path,
+          lang: lang.code,
+        );
         onProgress(List.of(cues), done, chunks());
       }
     } finally {
+      _busy.remove(cache.path);
       try {
         final f = File(wavPath);
         if (await f.exists()) await f.delete();
