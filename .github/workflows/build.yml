@@ -55,15 +55,22 @@ jobs:
       - name: Restore fixed signing key
         env:
           KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KSPASS: ${{ secrets.KS_PASS }}
         run: |
           mkdir -p ~/.android
           if [ -n "$KS" ]; then
             echo "$KS" | base64 -d > ~/.android/debug.keystore
-            echo "Using fixed signing key"
+            echo "Using fixed signing key (from secret)"
+          elif [ -n "$KSPASS" ] && [ -f signing/debug.keystore.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KSPASS -in signing/debug.keystore.enc -out ~/.android/debug.keystore \
+              || { echo "::error::Could not decrypt signing key: KS_PASS is wrong"; exit 1; }
+            echo "Using fixed signing key (encrypted file)"
+          else
+            echo "::warning::No fixed signing key found - building with a RANDOM key; this APK cannot update over an APK signed with another key"
+          fi
+          if [ -f ~/.android/debug.keystore ]; then
             keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias|SHA256" \
               || { echo "::error::Keystore invalid: alias must be androiddebugkey and password must be android"; exit 1; }
-          else
-            echo "::warning::Secret ANDROID_KEYSTORE_BASE64 not found - building with a RANDOM key; this APK cannot update over an APK signed with another key"
           fi
       - run: flutter build apk --release
       - name: Show APK signing fingerprint
