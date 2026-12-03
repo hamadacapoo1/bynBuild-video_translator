@@ -12,6 +12,7 @@ import 'instagram.dart';
 import 'link_download.dart';
 import 'player_page.dart';
 import 'translator.dart';
+import 'updater.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -599,6 +600,11 @@ class _HomePageState extends State<HomePage> {
                           style: t.bodySmall?.copyWith(color: Colors.white60)),
                     ],
                   ),
+                ),
+                IconButton(
+                  tooltip: 'التحقق من وجود تحديث',
+                  icon: const Icon(Icons.system_update_rounded, color: Colors.white70),
+                  onPressed: () => UpdateChecker.checkAndShow(context),
                 ),
               ]),
               const SizedBox(height: 28),
