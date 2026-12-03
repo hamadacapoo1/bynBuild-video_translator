@@ -80,6 +80,9 @@ class _HomePageState extends State<HomePage> {
     super.initState();
     _load();
     QueueManager.I.load();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) UpdateChecker.checkOnStartup(context);
+    });
   }
 
   Future<void> _load() async {
