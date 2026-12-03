@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
+import 'instagram.dart';
 import 'translator.dart';
 
 typedef Downloaded = ({String path, String name});
@@ -139,6 +141,98 @@ class LinkDownloader {
     }
   }
 
+  static const _ch = MethodChannel('audio_extractor');
+
+  /// ينسخ الفيديو المحمَّل إلى مجلد Movies/VideoTranslator في المعرض ويرجع مكانه.
+  static Future<String> saveToGallery(String path, String name) async {
+    var n = _safeName(name);
+    if (!n.contains('.')) n = '$n.mp4';
+    try {
+      final where = await _ch.invokeMethod<String>('save', {'path': path, 'name': n});
+      return where ?? n;
+    } on PlatformException catch (e) {
+      throw TranslateException('تعذّر حفظ الفيديو: ${e.message ?? e.code}');
+    }
+  }
+
+  /// يحمّل جودة يوتيوب محددة؛ إن كانت صورة فقط يحمّل الصوت ويدمجهما بالكود الأصلي للأندرويد.
+  Future<Downloaded?> downloadStreams(
+    Quality q,
+    String title, {
+    required void Function(double? progress) onProgress,
+    required bool Function() cancelled,
+  }) async {
+    final video = q.video!;
+    final audio = q.audio;
+    final dir = await getTemporaryDirectory();
+    final webm = video.container.name == 'webm';
+    final ext = webm ? 'webm' : 'mp4';
+    final out = File('${dir.path}/yt_${q.key}.$ext');
+    final name = '${_safeName(title)} (${q.label}).$ext';
+    if (await out.exists() && await out.length() > 0) return (path: out.path, name: name);
+
+    final yt = YoutubeExplode();
+    final vf = File('${out.path}.v');
+    final af = File('${out.path}.a');
+    final part = File('${out.path}.part');
+    final total = video.size.totalBytes + (audio?.size.totalBytes ?? 0);
+    var done = 0;
+
+    Future<bool> fetch(StreamInfo info, File f) async {
+      final sink = f.openWrite();
+      try {
+        await for (final c in yt.videos.streamsClient.get(info)) {
+          if (cancelled()) return false;
+          sink.add(c);
+          done += c.length;
+          onProgress(total > 0 ? (done / total * 0.97).clamp(0.0, 0.97) : null);
+        }
+      } finally {
+        await sink.close();
+      }
+      return true;
+    }
+
+    Future<void> cleanup() async {
+      for (final f in [vf, af, part]) {
+        try {
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+    }
+
+    try {
+      onProgress(0);
+      if (!await fetch(video, vf)) {
+        await cleanup();
+        return null;
+      }
+      if (audio == null) {
+        await vf.rename(out.path);
+        return (path: out.path, name: name);
+      }
+      if (!await fetch(audio, af)) {
+        await cleanup();
+        return null;
+      }
+      onProgress(0.98);
+      await _ch.invokeMethod('mux', {'video': vf.path, 'audio': af.path, 'out': part.path, 'webm': webm});
+      await part.rename(out.path);
+      return (path: out.path, name: name);
+    } on PlatformException catch (e) {
+      throw TranslateException('تعذّر دمج الصوت مع الفيديو: ${e.message ?? e.code}');
+    } on YoutubeExplodeException catch (e) {
+      throw TranslateException('تعذّر تحميل الجودة من يوتيوب: ${e.message}');
+    } on SocketException {
+      throw TranslateException(_noNet);
+    } on http.ClientException {
+      throw TranslateException(_noNet);
+    } finally {
+      await cleanup();
+      yt.close();
+    }
+  }
+
   /// يحمّل الملف على دفعات (Range). يرجع عدد البايتات، أو -1 عند الإلغاء.
   Future<int> _chunked(
     http.Client client,
@@ -245,7 +339,19 @@ class LinkDownloader {
 }
 
 
-typedef Quality = ({String label, String url});
+typedef Quality = ({
+  String label,
+  String url,
+  String info,
+  String key,
+  VideoStreamInfo? video,
+  AudioStreamInfo? audio,
+});
+
+String _safeName(String s) {
+  final t = s.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+  return t.isEmpty ? 'video' : t;
+}
 
 /// يقرأ صفحة ويب (أو رابط يوتيوب) ويستخرج رابط الفيديو الرئيسي بكل جوداته المتاحة.
 class _Cand {
@@ -453,17 +559,58 @@ class LinkExtractor {
     try {
       final video = await yt.videos.get(text);
       final manifest = await yt.videos.streamsClient.getManifest(video.id);
-      final list = manifest.muxed.toList()
-        ..sort((a, b) => b.videoResolution.height.compareTo(a.videoResolution.height));
-      if (list.isEmpty) throw TranslateException('لا توجد نسخة قابلة للتحميل لهذا الفيديو.');
-      final seen = <int>{};
-      final opts = <Quality>[];
-      for (final s in list) {
-        final h = s.videoResolution.height;
-        if (!seen.add(h)) continue;
-        opts.add((label: '${h}p • ${s.size.totalMegaBytes.toStringAsFixed(1)} MB', url: s.url.toString()));
+      String mb(num b) => (b / 1048576).toStringAsFixed(1);
+
+      final muxed = manifest.muxed.toList()
+        ..sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+      final vOnly = manifest.videoOnly.toList()
+        ..sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+      AudioStreamInfo? bestAudio(String container) {
+        final l = manifest.audioOnly.where((a) => a.container.name == container).toList()
+          ..sort((a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond));
+        return l.isEmpty ? null : l.last;
       }
-      return (page: text, title: video.title, options: opts);
+
+      final audioMp4 = bestAudio('mp4');
+      final audioWebm = bestAudio('webm');
+      final byH = <int, Quality>{};
+
+      // 1) صوت وصورة جاهزان معًا (تحميل مباشر)
+      for (final s in muxed) {
+        final h = s.videoResolution.height;
+        byH.putIfAbsent(
+            h,
+            () => (
+                  label: '${h}p',
+                  url: s.url.toString(),
+                  info: 'صوت وصورة معًا • ${mb(s.size.totalBytes)} MB • ${s.container.name}',
+                  key: '${video.id.value}_${h}p',
+                  video: s,
+                  audio: null,
+                ));
+      }
+      // 2) جودات أعلى: صورة وصوت منفصلان يُدمجان تلقائيًا (mp4 أولًا ثم webm)
+      for (final pass in const ['mp4', 'webm']) {
+        final a = pass == 'mp4' ? audioMp4 : audioWebm;
+        if (a == null) continue;
+        for (final v in vOnly) {
+          if (v.container.name != pass) continue;
+          final h = v.videoResolution.height;
+          if (byH.containsKey(h)) continue;
+          final fps = v.framerate.framesPerSecond.round();
+          byH[h] = (
+            label: fps > 30 ? '${h}p$fps' : '${h}p',
+            url: v.url.toString(),
+            info: 'صورة وصوت منفصلان يُدمجان تلقائيًا • ${mb(v.size.totalBytes + a.size.totalBytes)} MB • $pass',
+            key: '${video.id.value}_${h}p',
+            video: v,
+            audio: a,
+          );
+        }
+      }
+      if (byH.isEmpty) throw TranslateException('لا توجد نسخة قابلة للتحميل لهذا الفيديو.');
+      final hs = byH.keys.toList()..sort((a, b) => b.compareTo(a));
+      return (page: text, title: video.title, options: [for (final h in hs) byH[h]!]);
     } on YoutubeExplodeException catch (e) {
       throw TranslateException('تعذّر جلب الفيديو من يوتيوب: ${e.message}');
     } on SocketException {
@@ -475,6 +622,137 @@ class LinkExtractor {
     }
   }
 
+  static const _b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+  bool _isInstagram(Uri u) {
+    final h = u.host.toLowerCase();
+    return h == 'instagr.am' || h.endsWith('instagram.com');
+  }
+
+  String? _igMediaId(Uri u) {
+    final segs = u.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segs.length >= 3 && segs[0] == 'stories' && RegExp(r'^\d+$').hasMatch(segs[2])) return segs[2];
+    for (var i = 0; i < segs.length - 1; i++) {
+      if (const ['p', 'reel', 'reels', 'tv'].contains(segs[i])) {
+        var code = segs[i + 1];
+        if (code.length > 28) code = code.substring(0, code.length - 28);
+        var id = BigInt.zero;
+        for (final ch in code.split('')) {
+          final k = _b64.indexOf(ch);
+          if (k < 0) return null;
+          id = id * BigInt.from(64) + BigInt.from(k);
+        }
+        return id.toString();
+      }
+    }
+    return null;
+  }
+
+  Future<({String page, String? title, List<Quality> options})> _instagram(Uri uri) async {
+    final id = _igMediaId(uri);
+    if (id == null) {
+      throw TranslateException('رابط إنستجرام غير مدعوم. استخدم رابط منشور أو ريلز أو ستوري.');
+    }
+    final cookies = await InstagramAuth.cookies();
+    final loggedIn = cookies.contains('sessionid=');
+    final csrf = InstagramAuth.cookie(cookies, 'csrftoken');
+    final headers = {
+      'User-Agent': _ua,
+      'X-IG-App-ID': '936619743392459',
+      'X-ASBD-ID': '129477',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Accept': '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Referer': 'https://www.instagram.com/',
+      if (loggedIn) 'Cookie': cookies,
+      if (csrf != null) 'X-CSRFToken': csrf,
+    };
+
+    Map<String, dynamic>? data;
+    var needLogin = false, notFound = false;
+    try {
+      for (final host in const ['https://www.instagram.com', 'https://i.instagram.com']) {
+        final r = await http
+            .get(Uri.parse('$host/api/v1/media/$id/info/'), headers: headers)
+            .timeout(const Duration(seconds: 20));
+        final body = utf8.decode(r.bodyBytes, allowMalformed: true);
+        if (r.statusCode == 200) {
+          try {
+            data = jsonDecode(body) as Map<String, dynamic>;
+            break;
+          } catch (_) {}
+        } else if (r.statusCode == 404) {
+          notFound = true;
+        } else if (r.statusCode == 401 ||
+            r.statusCode == 403 ||
+            body.contains('login_required') ||
+            body.contains('checkpoint_required')) {
+          needLogin = true;
+        }
+      }
+    } on SocketException {
+      throw TranslateException(_noNet);
+    } on http.ClientException {
+      throw TranslateException(_noNet);
+    } on TimeoutException {
+      throw TranslateException('انتهت مهلة الاتصال بإنستجرام.');
+    }
+
+    if (data == null) {
+      if (!loggedIn) throw LoginRequiredException();
+      if (needLogin) {
+        throw LoginRequiredException('انتهت جلسة إنستجرام أو الحساب لا يملك صلاحية لهذا المنشور. سجّل الدخول من جديد.');
+      }
+      if (notFound) throw TranslateException('المنشور غير موجود، أو هو خاص ولا يتابعه حسابك.');
+      throw TranslateException('تعذّر جلب بيانات المنشور من إنستجرام.');
+    }
+
+    final items = data['items'];
+    if (items is! List || items.isEmpty || items.first is! Map) {
+      throw TranslateException('لم أجد بيانات لهذا المنشور.');
+    }
+    final item = items.first as Map;
+    var versions = item['video_versions'];
+    if (versions is! List && item['carousel_media'] is List) {
+      for (final c in item['carousel_media'] as List) {
+        if (c is Map && c['video_versions'] is List) {
+          versions = c['video_versions'];
+          break;
+        }
+      }
+    }
+    if (versions is! List || versions.isEmpty) {
+      throw TranslateException('هذا المنشور لا يحتوي على فيديو (صورة فقط).');
+    }
+    final byH = <int, Quality>{};
+    for (final v in versions) {
+      if (v is! Map || v['url'] == null) continue;
+      final h = (v['height'] as num?)?.toInt() ?? 0;
+      final w = (v['width'] as num?)?.toInt() ?? 0;
+      byH.putIfAbsent(
+          h,
+          () => (
+                label: h > 0 ? '${h}p' : 'الجودة الأصلية',
+                url: v['url'].toString(),
+                info: 'إنستجرام • ${w}x$h',
+                key: '',
+                video: null,
+                audio: null,
+              ));
+    }
+    if (byH.isEmpty) throw TranslateException('لم أجد رابط فيديو في هذا المنشور.');
+    final hs = byH.keys.toList()..sort((a, b) => b.compareTo(a));
+
+    String? title;
+    final cap = item['caption'];
+    if (cap is Map && cap['text'] != null) title = cap['text'].toString();
+    title ??= (item['user'] is Map ? (item['user'] as Map)['username']?.toString() : null);
+    title = title?.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (title != null && title.length > 60) title = title.substring(0, 60);
+    if (title != null && title.isEmpty) title = null;
+    return (page: uri.toString(), title: title ?? 'instagram', options: [for (final h in hs) byH[h]!]);
+  }
+
   Future<({String page, String? title, List<Quality> options})> extract(String raw) async {
     var text = raw.trim();
     if (!text.contains('://')) text = 'https://$text';
@@ -483,6 +761,7 @@ class LinkExtractor {
       throw TranslateException('الرابط غير صحيح. الصق رابط الصفحة كاملًا.');
     }
     if (_isYoutube(uri)) return _youtube(text);
+    if (_isInstagram(uri)) return _instagram(uri);
 
     final found = <String, _Cand>{};
     final hls = <String>{};
@@ -527,7 +806,9 @@ class LinkExtractor {
     }
     if (byQ.length >= 2) {
       final qs = byQ.keys.toList()..sort((a, b) => b.compareTo(a));
-      return (page: uri.toString(), title: title, options: [for (final q in qs) (label: '${q}p', url: byQ[q]!.url)]);
+      return (page: uri.toString(), title: title, options: [
+        for (final q in qs) (label: '${q}p', url: byQ[q]!.url, info: '', key: '', video: null, audio: null)
+      ]);
     }
 
     // لا جودات متعددة: نختار الأكبر حجمًا عند التعادل
@@ -547,7 +828,9 @@ class LinkExtractor {
     return (
       page: uri.toString(),
       title: title,
-      options: [(label: pick.q != null ? '${pick.q}p' : 'الجودة الأصلية', url: pick.url)],
+      options: [
+        (label: pick.q != null ? '${pick.q}p' : 'الجودة الأصلية', url: pick.url, info: '', key: '', video: null, audio: null)
+      ],
     );
   }
 }

@@ -8,6 +8,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'instagram.dart';
 import 'link_download.dart';
 import 'player_page.dart';
 import 'translator.dart';
@@ -64,6 +65,9 @@ class _HomePageState extends State<HomePage> {
   List<Quality> _options = [];
   final TextEditingController _directCtrl = TextEditingController();
   final Map<String, String> _titles = {};
+  final Map<String, Quality> _optByUrl = {};
+  bool _igLogged = false;
+  bool _igPrompted = false; // سؤال تسجيل الدخول يظهر مرة واحدة لكل رابط إنستجرام
   final Map<String, String> _referers = {};
 
   @override
@@ -113,11 +117,100 @@ class _HomePageState extends State<HomePage> {
   Future<void> _pasteLink() async {
     final d = await Clipboard.getData(Clipboard.kTextPlain);
     final t = d?.text?.trim();
-    if (t != null && t.isNotEmpty) setState(() => _linkCtrl.text = t);
+    if (t != null && t.isNotEmpty) {
+      setState(() => _linkCtrl.text = t);
+      _onLinkChanged(t);
+    }
   }
 
-  Future<void> _fromLink() async {
-    final direct = _directCtrl.text.trim();
+  bool _looksIg(String v) => v.contains('instagram.com') || v.contains('instagr.am');
+
+  // رابط إنستجرام كامل (فيه مسار بعد الدومين) وليس مجرد كلمة instagram.com
+  bool _fullIgLink(String v) => RegExp(r'(instagram\.com|instagr\.am)/\S+', caseSensitive: false).hasMatch(v);
+
+  Future<void> _onLinkChanged(String v) async {
+    if (_looksIg(v)) {
+      final ok = await InstagramAuth.isLoggedIn();
+      if (!mounted) return;
+      setState(() => _igLogged = ok);
+      // أول ما يوضع رابط إنستجرام وهو غير مسجّل الدخول: نفتح تسجيل الدخول مباشرة
+      if (!ok && !_igPrompted && _fullIgLink(v)) {
+        _igPrompted = true;
+        if (await _askLogin('لتحميل الفيديو من إنستجرام يُفضّل تسجيل الدخول.')) {
+          await _loginInstagram();
+        }
+      }
+    } else {
+      _igPrompted = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<bool> _loginInstagram() async {
+    final ok = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const InstagramLoginPage()),
+    );
+    if (ok == true && mounted) {
+      setState(() => _igLogged = true);
+      _snack('تم تسجيل الدخول إلى إنستجرام ✓');
+    }
+    return ok == true;
+  }
+
+  Future<void> _logoutInstagram() async {
+    if (!await _confirm('تسجيل الخروج من إنستجرام؟')) return;
+    await InstagramAuth.logout();
+    if (mounted) setState(() => _igLogged = false);
+  }
+
+  Future<bool> _askLogin(String msg) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('تسجيل الدخول مطلوب'),
+        content: Text('$msg\nسجّل الدخول بحسابك مرة واحدة وسيتذكّره التطبيق.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تسجيل الدخول')),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  Widget _igRow() {
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsetsDirectional.only(start: 14, end: 4),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.05),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(children: [
+        Icon(_igLogged ? Icons.check_circle_rounded : Icons.account_circle_outlined,
+            size: 20, color: _igLogged ? const Color(0xFF4ADE80) : Colors.white60),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(_igLogged ? 'مسجّل الدخول في إنستجرام' : 'غير مسجّل الدخول في إنستجرام',
+              style: const TextStyle(fontSize: 13)),
+        ),
+        TextButton(
+          onPressed: _igLogged ? _logoutInstagram : _loginInstagram,
+          child: Text(_igLogged ? 'تسجيل خروج' : 'تسجيل الدخول'),
+        ),
+      ]),
+    );
+  }
+
+  Future<void> _fromLink({bool saveOnly = false}) async {
+    var direct = _directCtrl.text.trim();
+    if (direct.isEmpty && _looksIg(_linkCtrl.text)) {
+      // رابط إنستجرام: نستخرج الرابط المباشر أولًا (وقد يطلب تسجيل الدخول)
+      await _extract();
+      if (!mounted) return;
+      direct = _directCtrl.text.trim();
+      if (direct.isEmpty) return; // أكثر من جودة: يختار المستخدم تبويبًا
+    }
     final text = direct.isNotEmpty ? direct : _linkCtrl.text.trim();
     if (text.isEmpty) {
       _snack('الصق رابط الفيديو أولًا.');
@@ -131,15 +224,27 @@ class _HomePageState extends State<HomePage> {
     });
     Downloaded? r;
     try {
-      r = await _dl.download(
-        text,
-        onProgress: (p) {
-          if (mounted) setState(() => _dlProgress = p);
-        },
-        cancelled: () => _cancelDl || !mounted,
-        referer: _referers[text],
-        nameHint: _titles[text],
-      );
+      void prog(double? p) {
+        if (mounted) setState(() => _dlProgress = p);
+      }
+
+      final opt = _optByUrl[text];
+      if (opt?.video != null) {
+        r = await _dl.downloadStreams(
+          opt!,
+          _titles[text] ?? 'video',
+          onProgress: prog,
+          cancelled: () => _cancelDl || !mounted,
+        );
+      } else {
+        r = await _dl.download(
+          text,
+          onProgress: prog,
+          cancelled: () => _cancelDl || !mounted,
+          referer: _referers[text],
+          nameHint: _titles[text],
+        );
+      }
     } on TranslateException catch (e) {
       _snack(e.message);
     } catch (e) {
@@ -147,10 +252,25 @@ class _HomePageState extends State<HomePage> {
     }
     if (mounted) setState(() => _downloading = false);
     if (r != null && mounted) {
-      _linkCtrl.clear();
-      _directCtrl.clear();
-      setState(() => _options = []);
-      await _open(r.path, r.name);
+      if (saveOnly) {
+        try {
+          final where = await LinkDownloader.saveToGallery(r.path, r.name);
+          try {
+            await File(r.path).delete(); // النسخة المؤقتة لم تعد لازمة
+          } catch (_) {}
+          _snack('تم حفظ الفيديو في: $where');
+        } on TranslateException catch (e) {
+          _snack(e.message);
+        } catch (e) {
+          _snack('تعذّر حفظ الفيديو: $e');
+        }
+      } else {
+        _linkCtrl.clear();
+        _igPrompted = false;
+        _directCtrl.clear();
+        setState(() => _options = []);
+        await _open(r.path, r.name);
+      }
     }
   }
 
@@ -170,6 +290,7 @@ class _HomePageState extends State<HomePage> {
       final r = await _ex.extract(text);
       if (!mounted) return;
       for (final o in r.options) {
+        _optByUrl[o.url] = o;
         _referers[o.url] = r.page;
         if (r.title != null) _titles[o.url] = r.title!;
       }
@@ -179,13 +300,57 @@ class _HomePageState extends State<HomePage> {
       });
       _snack(r.options.length == 1
           ? 'تم استخراج الرابط المباشر ✓'
-          : 'وجدت ${r.options.length} جودات، اختر واحدة.');
+          : 'وجدت ${r.options.length} جودات، اختر واحدة من التبويبات.');
+    } on LoginRequiredException catch (e) {
+      if (mounted) setState(() => _extracting = false);
+      if (mounted && await _askLogin(e.message) && await _loginInstagram()) {
+        await _extract();
+      }
+      return;
     } on TranslateException catch (e) {
       _snack(e.message);
     } catch (e) {
       _snack('تعذّر قراءة الصفحة: $e');
     }
     if (mounted) setState(() => _extracting = false);
+  }
+
+  Widget _qualityTabs() {
+    final cur = _directCtrl.text.trim();
+    Quality? sel;
+    for (final o in _options) {
+      if (o.url == cur) sel = o;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('الجودات المتاحة (${_options.length}):',
+            style: const TextStyle(fontSize: 13, color: Colors.white70)),
+        const SizedBox(height: 8),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (final o in _options)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: ChoiceChip(
+                    label: Text(o.label, style: const TextStyle(fontWeight: FontWeight.w600)),
+                    selected: o.url == cur,
+                    showCheckmark: false,
+                    onSelected: (_) => setState(() => _directCtrl.text = o.url),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (sel != null && sel.info.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(sel.info, style: const TextStyle(fontSize: 12.5, color: Colors.white60, height: 1.5)),
+          ),
+      ],
+    );
   }
 
   Widget _linkCard(TextTheme t) {
@@ -226,6 +391,7 @@ class _HomePageState extends State<HomePage> {
             textDirection: TextDirection.ltr,
             textInputAction: TextInputAction.go,
             onSubmitted: (_) => _fromLink(),
+            onChanged: _onLinkChanged,
             decoration: InputDecoration(
               hintText: 'https://...',
               filled: true,
@@ -238,6 +404,7 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           ),
+          if (_looksIg(_linkCtrl.text)) _igRow(),
           const SizedBox(height: 12),
           if (_downloading) ...[
             Row(children: [
@@ -267,22 +434,9 @@ class _HomePageState extends State<HomePage> {
                 label: Text(_extracting ? 'جارٍ فحص الرابط…' : 'استخراج الرابط المباشر والجودات'),
               ),
             ),
-            if (_options.length > 1) ...[
+            if (_options.isNotEmpty) ...[
               const SizedBox(height: 14),
-              const Text('اختر الجودة:', style: TextStyle(fontSize: 13, color: Colors.white70)),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final o in _options)
-                    ChoiceChip(
-                      label: Text(o.label),
-                      selected: _directCtrl.text.trim() == o.url,
-                      onSelected: (_) => setState(() => _directCtrl.text = o.url),
-                    ),
-                ],
-              ),
+              _qualityTabs(),
             ],
             const SizedBox(height: 14),
             TextField(
@@ -317,6 +471,15 @@ class _HomePageState extends State<HomePage> {
                 onPressed: _extracting ? null : _fromLink,
                 icon: const Icon(Icons.download_rounded),
                 label: const Text('حمّل وافتح للترجمة'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: _extracting ? null : () => _fromLink(saveOnly: true),
+                icon: const Icon(Icons.save_alt_rounded),
+                label: const Text('تحميل الفيديو بدون ترجمة'),
               ),
             ),
           ],

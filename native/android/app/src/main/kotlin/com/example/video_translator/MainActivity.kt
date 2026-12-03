@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -47,6 +48,7 @@ private class WavSink(private val file: RandomAccessFile) {
 
 class MainActivity : FlutterActivity() {
     private val worker = Executors.newSingleThreadExecutor()
+    private val muxWorker = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -54,6 +56,54 @@ class MainActivity : FlutterActivity() {
         setupBurn(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "audio_extractor")
             .setMethodCallHandler { call, result ->
+                if (call.method == "ig_cookies") {
+                    try {
+                        val cm = android.webkit.CookieManager.getInstance()
+                        cm.flush()
+                        result.success(cm.getCookie("https://www.instagram.com") ?: "")
+                    } catch (e: Throwable) {
+                        result.success("")
+                    }
+                    return@setMethodCallHandler
+                }
+                if (call.method == "ig_logout") {
+                    try {
+                        val cm = android.webkit.CookieManager.getInstance()
+                        cm.removeAllCookies(null)
+                        cm.flush()
+                    } catch (e: Throwable) {}
+                    result.success(null)
+                    return@setMethodCallHandler
+                }
+                if (call.method == "save") {
+                    val p = call.argument<String>("path") ?: ""
+                    val n = call.argument<String>("name") ?: "video.mp4"
+                    muxWorker.execute {
+                        try {
+                            val mime = if (n.endsWith(".webm", true)) "video/webm" else "video/mp4"
+                            val where = publish(File(p), n, mime)
+                            ui.post { result.success(where) }
+                        } catch (e: Throwable) {
+                            ui.post { result.error("SAVE", e.message ?: e.javaClass.simpleName, null) }
+                        }
+                    }
+                    return@setMethodCallHandler
+                }
+                if (call.method == "mux") {
+                    val v = call.argument<String>("video") ?: ""
+                    val a = call.argument<String>("audio") ?: ""
+                    val o = call.argument<String>("out") ?: ""
+                    val webm = call.argument<Boolean>("webm") ?: false
+                    muxWorker.execute {
+                        try {
+                            muxStreams(v, a, o, webm)
+                            ui.post { result.success(o) }
+                        } catch (e: Throwable) {
+                            ui.post { result.error("MUX", e.message ?: e.javaClass.simpleName, null) }
+                        }
+                    }
+                    return@setMethodCallHandler
+                }
                 if (call.method != "extract") {
                     result.notImplemented()
                     return@setMethodCallHandler
@@ -73,6 +123,65 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
+    }
+
+    // ───────────── دمج مسار الصورة مع مسار الصوت (جودات يوتيوب العالية) ─────────────
+    private fun muxStreams(videoPath: String, audioPath: String, outPath: String, webm: Boolean) {
+        if (webm && Build.VERSION.SDK_INT < 26) throw IllegalStateException("webm mux needs Android 8+")
+        val vEx = MediaExtractor()
+        val aEx = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var started = false
+        try {
+            vEx.setDataSource(videoPath)
+            aEx.setDataSource(audioPath)
+            fun pick(ex: MediaExtractor, prefix: String): Int {
+                for (i in 0 until ex.trackCount) {
+                    val m = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
+                    if (m.startsWith(prefix)) return i
+                }
+                return -1
+            }
+            val vt = pick(vEx, "video/")
+            val at = pick(aEx, "audio/")
+            if (vt < 0 || at < 0) throw IllegalStateException("track missing")
+            vEx.selectTrack(vt)
+            aEx.selectTrack(at)
+            File(outPath).delete()
+            val mx = MediaMuxer(
+                outPath,
+                if (webm) MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            )
+            muxer = mx
+            val vi = mx.addTrack(vEx.getTrackFormat(vt))
+            val ai = mx.addTrack(aEx.getTrackFormat(at))
+            mx.start()
+            started = true
+            val buf = ByteBuffer.allocate(8 shl 20)
+            val info = MediaCodec.BufferInfo()
+            var vDone = false
+            var aDone = false
+            while (!vDone || !aDone) {
+                val useV = !vDone && (aDone || vEx.sampleTime <= aEx.sampleTime)
+                val ex = if (useV) vEx else aEx
+                val idx = if (useV) vi else ai
+                buf.clear()
+                val n = ex.readSampleData(buf, 0)
+                if (n < 0) {
+                    if (useV) vDone = true else aDone = true
+                    continue
+                }
+                val key = (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                info.set(0, n, ex.sampleTime, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                mx.writeSampleData(idx, buf, info)
+                ex.advance()
+            }
+        } finally {
+            try { if (started) muxer?.stop() } catch (_: Throwable) {}
+            try { muxer?.release() } catch (_: Throwable) {}
+            vEx.release()
+            aEx.release()
+        }
     }
 
     // ───────────── حفظ الفيديو مع الترجمة المحروقة ─────────────
@@ -130,11 +239,11 @@ class MainActivity : FlutterActivity() {
     }
 
     /** ينسخ الفيديو الناتج إلى مجلد Movies/VideoTranslator ويعيد وصف المكان. */
-    private fun publish(src: File, name: String): String {
+    private fun publish(src: File, name: String, mime: String = "video/mp4"): String {
         if (Build.VERSION.SDK_INT >= 29) {
             val cv = ContentValues()
             cv.put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            cv.put(MediaStore.Video.Media.MIME_TYPE, mime)
             cv.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/VideoTranslator")
             cv.put(MediaStore.Video.Media.IS_PENDING, 1)
             val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)

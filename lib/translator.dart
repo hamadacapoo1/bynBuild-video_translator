@@ -394,28 +394,79 @@ class Translator {
     throw _groqError(lastCode ?? 0, lastMsg);
   }
 
+  List<String>? _chatList;
+
+  /// يجلب نماذج المحادثة المتاحة فعليًا لمفتاح Groq (بدل الاعتماد على أسماء ثابتة قد تُحذف).
+  Future<List<String>> _availableChatModels() async {
+    if (_chatList != null) return _chatList!;
+    final out = <String>[];
+    try {
+      final r = await _client
+          .get(Uri.parse('$_groq/models'), headers: {'Authorization': 'Bearer $apiKey'})
+          .timeout(const Duration(seconds: 20));
+      if (r.statusCode == 200) {
+        final data = (jsonDecode(_utf(r))['data'] as List?) ?? const [];
+        for (final m in data) {
+          if (m is! Map) continue;
+          final id = (m['id'] ?? '').toString();
+          if (id.isEmpty || m['active'] == false) continue;
+          if (RegExp(r'whisper|guard|tts|playai|orpheus|embed|safeguard|compound', caseSensitive: false)
+              .hasMatch(id)) {
+            continue;
+          }
+          out.add(id);
+        }
+      }
+    } catch (_) {}
+    const prefs = ['llama-3.3-70b', 'gpt-oss-120b', 'llama-4', 'kimi', 'qwen', 'gpt-oss-20b', 'llama-3.1-8b'];
+    int rank(String id) {
+      final l = id.toLowerCase();
+      for (var i = 0; i < prefs.length; i++) {
+        if (l.contains(prefs[i])) return i;
+      }
+      return prefs.length;
+    }
+
+    out.sort((a, b) => rank(a).compareTo(rank(b)));
+    _chatList = out.isNotEmpty ? out.take(6).toList() : List.of(_chatModels);
+    return _chatList!;
+  }
+
+  Future<http.Response> _chat(String model, String system, String user, {required bool json}) {
+    return _groqSend(() => _client.post(
+          Uri.parse('$_groq/chat/completions'),
+          headers: {'Authorization': 'Bearer $apiKey', 'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'model': model,
+            'temperature': 0.2,
+            if (json) 'response_format': {'type': 'json_object'},
+            'messages': [
+              {'role': 'system', 'content': system},
+              {'role': 'user', 'content': user},
+            ],
+          }),
+        ));
+  }
+
   Future<List<String>> _translateBatch(List<String> lines, Lang lang) async {
     final input = {for (var i = 0; i < lines.length; i++) '${i + 1}': lines[i]};
     final system = 'You are a professional subtitle translator. The user sends a JSON object whose values are '
         'consecutive lines of speech from a video. Translate every value into ${lang.name}, keeping the same keys. '
         'Translate the meaning naturally, as subtitles; keep each line short; do not merge, skip or reorder lines; '
         'do not add notes. Reply with ONLY the resulting JSON object.';
-    int? lastCode;
-    var lastMsg = '';
-    for (var mi = _chatIdx; mi < _chatModels.length; mi++) {
-      final r = await _groqSend(() => _client.post(
-            Uri.parse('$_groq/chat/completions'),
-            headers: {'Authorization': 'Bearer $apiKey', 'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'model': _chatModels[mi],
-              'temperature': 0.2,
-              'response_format': {'type': 'json_object'},
-              'messages': [
-                {'role': 'system', 'content': system},
-                {'role': 'user', 'content': jsonEncode(input)},
-              ],
-            }),
-          ));
+    final user = jsonEncode(input);
+    final models = await _availableChatModels();
+    String? rate, other;
+    var parseFailed = false;
+
+    for (var k = 0; k < models.length; k++) {
+      final mi = (_chatIdx + k) % models.length;
+      final model = models[mi];
+      var r = await _chat(model, system, user, json: true);
+      if (r.statusCode == 400) {
+        // بعض النماذج لا تدعم response_format، نعيد المحاولة بدونه
+        r = await _chat(model, system, user, json: false);
+      }
       final body = _utf(r);
       if (r.statusCode == 200) {
         try {
@@ -426,17 +477,23 @@ class Translator {
           _chatIdx = mi;
           return [for (var i = 0; i < lines.length; i++) (m['${i + 1}'] ?? lines[i]).toString()];
         } catch (_) {
-          lastCode = 0;
-          lastMsg = '';
+          parseFailed = true;
           continue;
         }
       }
-      lastCode = r.statusCode;
-      lastMsg = _errMsg(body);
-      if (r.statusCode == 401) throw _groqError(401, lastMsg);
+      final msg = _errMsg(body);
+      if (r.statusCode == 401) throw _groqError(401, msg);
+      if (r.statusCode == 429) {
+        rate ??= msg;
+      } else if (r.statusCode != 404) {
+        other ??= '(${r.statusCode}) [$model] $msg';
+      }
     }
-    if (lastCode == 0) throw TranslateException('وصل ردّ غير مفهوم من خدمة الترجمة، أعد المحاولة.');
-    throw _groqError(lastCode ?? 0, lastMsg);
+    if (rate != null) throw _groqError(429, rate);
+    if (other != null) throw TranslateException('خطأ من خدمة الترجمة: $other');
+    if (parseFailed) throw TranslateException('وصل ردّ غير مفهوم من خدمة الترجمة، أعد المحاولة.');
+    throw TranslateException(
+        'لا يوجد نموذج ترجمة متاح لمفتاح Groq الحالي. النماذج التي جرّبتها: ${models.join(', ')}');
   }
 
   String _errMsg(String body) {
