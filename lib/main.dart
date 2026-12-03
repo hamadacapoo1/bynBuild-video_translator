@@ -8,6 +8,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'browser_page.dart';
 import 'instagram.dart';
 import 'link_download.dart';
 import 'player_page.dart';
@@ -502,6 +503,63 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Future<void> _openBrowser() async {
+    if (_downloading) {
+      _snack('انتظر انتهاء التحميل الحالي أو ألغه أولًا.');
+      return;
+    }
+    final cur = _linkCtrl.text.trim();
+    final url = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => BrowserPage(initial: cur.startsWith('http') ? cur : null)),
+    );
+    if (url == null || !mounted) return;
+    setState(() {
+      _linkCtrl.text = url;
+      _directCtrl.clear();
+      _options = [];
+    });
+    _onLinkChanged(url);
+    _snack('تم وضع الرابط في خانة "ترجمة فيديو من رابط" ✓');
+  }
+
+  Widget _browserCard(TextTheme t) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: _openBrowser,
+        child: Ink(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            color: Colors.white.withValues(alpha: 0.06),
+            border: Border.all(color: const Color(0x33FF8A80)),
+          ),
+          child: Row(children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                  color: const Color(0xFFE53935).withValues(alpha: 0.25), shape: BoxShape.circle),
+              child: const Icon(Icons.public_rounded, color: Color(0xFFFF8A80)),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('متصفح للبحث عن الفيديو', style: t.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                  Text('افتح أي موقع، وخذ رابط الصفحة اللي فيها الفيديو للتحميل',
+                      style: t.bodySmall?.copyWith(color: Colors.white60)),
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_left_rounded, color: Colors.white54),
+          ]),
+        ),
+      ),
+    );
+  }
+
   Future<void> _open(String path, String name) async {
     if (!await File(path).exists()) {
       _snack('الملف لم يعد موجودًا، اختره من جديد.');
@@ -651,6 +709,8 @@ class _HomePageState extends State<HomePage> {
               ),
               const SizedBox(height: 16),
               _linkCard(t),
+              const SizedBox(height: 16),
+              _browserCard(t),
               const SizedBox(height: 16),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
