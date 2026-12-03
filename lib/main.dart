@@ -61,7 +61,9 @@ class _HomePageState extends State<HomePage> {
   double? _dlProgress;
   final LinkExtractor _ex = LinkExtractor();
   bool _extracting = false;
-  List<String> _found = [];
+  List<Quality> _options = [];
+  final TextEditingController _directCtrl = TextEditingController();
+  final Map<String, String> _titles = {};
   final Map<String, String> _referers = {};
 
   @override
@@ -104,6 +106,7 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     _cancelDl = true;
     _linkCtrl.dispose();
+    _directCtrl.dispose();
     super.dispose();
   }
 
@@ -114,7 +117,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _fromLink() async {
-    final text = _linkCtrl.text.trim();
+    final direct = _directCtrl.text.trim();
+    final text = direct.isNotEmpty ? direct : _linkCtrl.text.trim();
     if (text.isEmpty) {
       _snack('الصق رابط الفيديو أولًا.');
       return;
@@ -134,6 +138,7 @@ class _HomePageState extends State<HomePage> {
         },
         cancelled: () => _cancelDl || !mounted,
         referer: _referers[text],
+        nameHint: _titles[text],
       );
     } on TranslateException catch (e) {
       _snack(e.message);
@@ -143,6 +148,8 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() => _downloading = false);
     if (r != null && mounted) {
       _linkCtrl.clear();
+      _directCtrl.clear();
+      setState(() => _options = []);
       await _open(r.path, r.name);
     }
   }
@@ -156,65 +163,29 @@ class _HomePageState extends State<HomePage> {
     FocusScope.of(context).unfocus();
     setState(() {
       _extracting = true;
-      _found = [];
+      _options = [];
+      _directCtrl.clear();
     });
     try {
       final r = await _ex.extract(text);
       if (!mounted) return;
-      for (final u in r.urls) {
-        _referers[u] = r.page;
+      for (final o in r.options) {
+        _referers[o.url] = r.page;
+        if (r.title != null) _titles[o.url] = r.title!;
       }
       setState(() {
-        _found = r.urls;
-        if (r.urls.length == 1) _linkCtrl.text = r.urls.first;
+        _options = r.options;
+        if (r.options.length == 1) _directCtrl.text = r.options.first.url;
       });
-      _snack(r.urls.length == 1
+      _snack(r.options.length == 1
           ? 'تم استخراج الرابط المباشر ✓'
-          : 'وجدت ${r.urls.length} روابط، اختر واحدًا منها.');
+          : 'وجدت ${r.options.length} جودات، اختر واحدة.');
     } on TranslateException catch (e) {
       _snack(e.message);
     } catch (e) {
       _snack('تعذّر قراءة الصفحة: $e');
     }
     if (mounted) setState(() => _extracting = false);
-  }
-
-  Widget _foundList() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const SizedBox(height: 4),
-        const Text('الروابط المستخرجة (اضغط لاختيار رابط):',
-            style: TextStyle(fontSize: 13, color: Colors.white70)),
-        const SizedBox(height: 8),
-        for (final u in _found)
-          Container(
-            margin: const EdgeInsets.only(bottom: 6),
-            decoration: BoxDecoration(
-              color: u == _linkCtrl.text.trim()
-                  ? const Color(0x33E53935)
-                  : Colors.white.withValues(alpha: 0.05),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: ListTile(
-              dense: true,
-              onTap: () => setState(() => _linkCtrl.text = u),
-              title: Directionality(
-                textDirection: TextDirection.ltr,
-                child: Text(u, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
-              ),
-              trailing: IconButton(
-                tooltip: 'نسخ',
-                icon: const Icon(Icons.copy_rounded, size: 18),
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: u));
-                  _snack('تم نسخ الرابط');
-                },
-              ),
-            ),
-          ),
-      ],
-    );
   }
 
   Widget _linkCard(TextTheme t) {
@@ -293,10 +264,53 @@ class _HomePageState extends State<HomePage> {
                 icon: _extracting
                     ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.travel_explore_rounded),
-                label: Text(_extracting ? 'جارٍ فحص الصفحة…' : 'استخراج الرابط المباشر من صفحة'),
+                label: Text(_extracting ? 'جارٍ فحص الرابط…' : 'استخراج الرابط المباشر والجودات'),
               ),
             ),
-            const SizedBox(height: 8),
+            if (_options.length > 1) ...[
+              const SizedBox(height: 14),
+              const Text('اختر الجودة:', style: TextStyle(fontSize: 13, color: Colors.white70)),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final o in _options)
+                    ChoiceChip(
+                      label: Text(o.label),
+                      selected: _directCtrl.text.trim() == o.url,
+                      onSelected: (_) => setState(() => _directCtrl.text = o.url),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 14),
+            TextField(
+              controller: _directCtrl,
+              keyboardType: TextInputType.url,
+              textDirection: TextDirection.ltr,
+              minLines: 1,
+              maxLines: 2,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'الرابط المباشر',
+                hintText: 'يظهر هنا بعد الاستخراج/اختيار الجودة',
+                filled: true,
+                fillColor: Colors.white.withValues(alpha: 0.06),
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: BorderSide.none),
+                suffixIcon: IconButton(
+                  tooltip: 'نسخ',
+                  icon: const Icon(Icons.copy_rounded, size: 20),
+                  onPressed: () {
+                    final v = _directCtrl.text.trim();
+                    if (v.isEmpty) return;
+                    Clipboard.setData(ClipboardData(text: v));
+                    _snack('تم نسخ الرابط');
+                  },
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
@@ -305,10 +319,6 @@ class _HomePageState extends State<HomePage> {
                 label: const Text('حمّل وافتح للترجمة'),
               ),
             ),
-            if (_found.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              _foundList(),
-            ],
           ],
         ],
       ),
